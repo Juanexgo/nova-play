@@ -1,0 +1,31 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/nova-core",
+  "crates/nova-ipc",
+  "crates/nova-hardware",
+  "crates/nova-game-dna",
+  "crates/nova-game-intelligence",
+  "crates/nova-runtime",
+  "crates/nova-compatibility",
+  "crates/nova-security",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["NOVA PLAY Contributors"]
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde", "clock"] }
+thiserror = "2"
+rusqlite = { version = "0.32", features = ["bundled"] }
+sha2 = "0.10"
+hex = "0.4"
+log = "0.4"
+env_logger = "0.11"
+walkdir = "2"

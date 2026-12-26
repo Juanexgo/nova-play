@@ -1,0 +1,534 @@
+import SwiftUI
+import AppKit
+
+enum NavPage: String, CaseIterable, Identifiable {
+    case home = "Home"
+    case library = "Game Library"
+    case runtimes = "Runtimes"
+    case reports = "Reports"
+    case settings = "Settings"
+    var id: String { rawValue }
+    var icon: String {
+        switch self {
+        case .home: return "macbook.gen2"
+        case .library: return "gamecontroller"
+        case .runtimes: return "shippingbox"
+        case .reports: return "doc.text.magnifyingglass"
+        case .settings: return "gearshape"
+        }
+    }
+}
+
+@MainActor
+final class AppModel: ObservableObject {
+    let core = CoreClient()
+    @Published var selectedPage: NavPage = .home
+    @Published var hardware: JSONValue? = nil
+    @Published var runtimes: JSONValue? = nil
+    @Published var scanResult: JSONValue? = nil
+    @Published var games: [GameItem] = []
+    @Published var selectedGameID: String? = nil
+    @Published var selectedReport: JSONValue? = nil
+    @Published var reports: [ReportItem] = []
+    @Published var status: String = "Ready"
+    @Published var error: String? = nil
+    @Published var loading = false
+    @Published var scanPath: String = ""
+
+    var selectedGame: GameItem? { games.first { $0.id == selectedGameID } }
+
+    func boot() async {
+        loading = true; error = nil; status = "Starting nova-core..."
+        do {
+            try await core.start()
+            let info = try await core.call(method: "core.getInfo")
+            let ver = info["version"]?.stringValue ?? "?"
+            status = "Core connected (v\(ver))"
+            await refreshHardware()
+            await refreshRuntimes()
+            await refreshReports()
+        } catch {
+            self.error = error.localizedDescription
+            status = "Core unavailable"
+        }
+        loading = false
+    }
+
+    func refreshHardware() async {
+        do {
+            status = "Detecting hardware..."
+            let hw = try await core.call(method: "hardware.getProfile")
+            hardware = hw
+            status = "Hardware profile loaded"
+        } catch { self.error = error.localizedDescription; status = "Hardware detection failed" }
+    }
+
+    func refreshRuntimes() async {
+        do {
+            status = "Discovering runtimes..."
+            let r = try await core.call(method: "runtimes.discover")
+            runtimes = r
+            status = "Runtimes scanned"
+        } catch { self.error = error.localizedDescription; status = "Runtime discovery failed" }
+    }
+
+    func pickAndScanFolder() async {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Scan for Games"
+        panel.message = "Select a folder containing Windows games (.exe)"
+        if panel.runModal() == .OK, let url = panel.url {
+            scanPath = url.path
+            await scanFolder(path: url.path)
+        }
+    }
+
+    func scanFolder(path: String) async {
+        loading = true; error = nil; status = "Scanning \(path)..."
+        do {
+            let res = try await core.call(method: "games.scanFolder", params: ["path": path])
+            scanResult = res
+            if let arr = res["games"]?.arrayValue {
+                games = arr.compactMap { g in
+                    guard let obj = g.objectValue else { return nil }
+                    let id = obj["id"]?.stringValue ?? UUID().uuidString
+                    let name = obj["display_name"]?.stringValue ?? "Unknown"
+                    let p = obj["path"]?.stringValue ?? ""
+                    let size = obj["size_bytes"]?.doubleValue ?? 0
+                    let fp = obj["fingerprint_sha256"]?.stringValue ?? ""
+                    let dna = obj["dna"]
+                    return GameItem(id: id, name: name, path: p, sizeBytes: size, fingerprint: fp, dna: dna)
+                }
+            }
+            status = "Scan complete — \(games.count) game(s) found"
+        } catch { self.error = error.localizedDescription; status = "Scan failed" }
+        loading = false
+    }
+
+    func generateDiagnostic(for game: GameItem) async {
+        guard let dna = game.dna else { error = "No Game DNA available for this item"; return }
+        loading = true; error = nil; status = "Generating diagnostic for \(game.name)..."
+        do {
+            // Pass dna directly; core will also store report
+            let params: [String: Any] = [
+                "game_name": game.name,
+                "game_path": game.path,
+                "game_dna": try jsonObject(from: dna)
+            ]
+            let report = try await core.call(method: "diagnostics.generate", params: params)
+            selectedReport = report
+            status = "Diagnostic generated"
+            await refreshReports()
+            selectedPage = .reports
+        } catch { self.error = error.localizedDescription; status = "Diagnostic failed" }
+        loading = false
+    }
+
+    func refreshReports() async {
+        do {
+            let res = try await core.call(method: "reports.list")
+            if let arr = res["reports"]?.arrayValue {
+                reports = arr.compactMap { r in
+                    guard let o = r.objectValue else { return nil }
+                    return ReportItem(
+                        id: o["id"]?.stringValue ?? UUID().uuidString,
+                        status: o["status"]?.stringValue ?? "Unknown",
+                        confidence: o["confidence"]?.stringValue ?? "?",
+                        gameName: o["game_name"]?.stringValue ?? "Unknown",
+                        createdAt: o["created_at"]?.stringValue ?? "",
+                        raw: r
+                    )
+                }
+            }
+        } catch { /* non-fatal */ }
+    }
+
+    func jsonObject(from value: JSONValue) throws -> Any {
+        let data = try JSONEncoder().encode(value)
+        return try JSONSerialization.jsonObject(with: data)
+    }
+}
+
+struct ContentView: View {
+    @StateObject var model = AppModel()
+
+    var body: some View {
+        NavigationSplitView {
+            List(NavPage.allCases, selection: $model.selectedPage) { page in
+                Label(page.rawValue, systemImage: page.icon).tag(page)
+            }
+            .navigationSplitViewColumnWidth(min: 180, ideal: 200)
+        } detail: {
+            VStack(spacing: 0) {
+                detail
+                Divider()
+                HStack {
+                    if model.loading { ProgressView().controlSize(.small) }
+                    Text(model.status).font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    if let err = model.error {
+                        Text(err).font(.caption).foregroundStyle(.red).lineLimit(1)
+                    }
+                }
+                .padding(.horizontal).padding(.vertical, 8)
+                .background(.bar)
+            }
+        }
+        .frame(minWidth: 980, minHeight: 640)
+        .task { await model.boot() }
+    }
+
+    @ViewBuilder
+    var detail: some View {
+        switch model.selectedPage {
+        case .home: HomeView(model: model)
+        case .library: LibraryView(model: model)
+        case .runtimes: RuntimesView(model: model)
+        case .reports: ReportsView(model: model)
+        case .settings: SettingsView(model: model)
+        }
+    }
+}
+
+struct HomeView: View {
+    @ObservedObject var model: AppModel
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                HStack {
+                    VStack(alignment: .leading) {
+                        Text("NOVA PLAY").font(.largeTitle).bold()
+                        Text("Intelligent Adaptive Gaming & Compatibility Platform")
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Refresh Hardware") { Task { await model.refreshHardware() } }
+                }
+                if let hw = model.hardware {
+                    GroupBox("Hardware Profile (real)") {
+                        Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 8) {
+                            row("Model", hw["model_name"]?.stringValue ?? "Unknown")
+                            row("Identifier", hw["model_identifier"]?.stringValue ?? "Unknown")
+                            row("CPU", hw["cpu"]?["brand"]?.stringValue ?? "Unknown")
+                            row("Arch", hw["cpu"]?["arch"]?.stringValue ?? "?")
+                            row("Cores", "\(Int(hw["cpu"]?["cores_logical"]?.doubleValue ?? 0)) logical / \(Int(hw["cpu"]?["cores_physical"]?.doubleValue ?? 0)) physical")
+                            row("Memory", bytes(hw["memory"]?["total_bytes"]?.doubleValue))
+                            row("GPU", hw["gpu"]?["name"]?.stringValue ?? "Unknown")
+                            row("Metal", hw["gpu"]?["metal_family"]?.stringValue ?? "Unknown")
+                            row("macOS", "\(hw["os"]?["version"]?.stringValue ?? "?") (\(hw["os"]?["build"]?.stringValue ?? "?"))")
+                            row("Disk free", bytes(hw["disk"]?["free_bytes"]?.doubleValue))
+                            row("Power", (hw["power"]?["on_ac"]?.boolValue == true) ? "AC Power" : "Battery/Unknown")
+                            row("Rosetta 2", (hw["capabilities"]?["rosetta2_installed"]?.boolValue == true) ? "Installed" : "Not detected")
+                        }.padding(.top, 4)
+                    }
+                } else {
+                    ContentUnavailableView("No hardware profile yet", systemImage: "cpu", description: Text("Connect to core to load real hardware data."))
+                }
+
+                GroupBox("Status") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Games scanned: \(model.games.count)")
+                        Text("Runtimes detected: \(model.runtimes?["runtimes"]?.arrayValue?.count ?? 0)")
+                        Text("Reports: \(model.reports.count)")
+                        Text("Execution tests: none (MVP is analysis-only)")
+                            .foregroundStyle(.secondary)
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }.padding()
+        }
+    }
+
+    func row(_ label: String, _ value: String) -> some View {
+        GridRow {
+            Text(label).foregroundStyle(.secondary)
+            Text(value).textSelection(.enabled)
+        }
+    }
+}
+
+struct LibraryView: View {
+    @ObservedObject var model: AppModel
+    var body: some View {
+        HSplitView {
+            VStack(alignment: .leading) {
+                HStack {
+                    Text("Game Library").font(.title2).bold()
+                    Spacer()
+                    Button("Scan Folder...") { Task { await model.pickAndScanFolder() } }
+                }.padding([.horizontal, .top])
+                if !model.scanPath.isEmpty {
+                    Text("Root: \(model.scanPath)").font(.caption).foregroundStyle(.secondary).padding(.horizontal)
+                }
+                List(model.games, selection: $model.selectedGameID) { g in
+                    VStack(alignment: .leading) {
+                        Text(g.name).font(.headline)
+                        Text(g.path).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    }.tag(g.id)
+                }
+            }.frame(minWidth: 350)
+
+            Group {
+                if let game = model.selectedGame {
+                    GameDetailView(model: model, game: game)
+                } else {
+                    ContentUnavailableView("Select a game", systemImage: "gamecontroller", description: Text("Scan a folder to discover Windows .exe files."))
+                }
+            }.frame(minWidth: 420)
+        }
+    }
+}
+
+struct GameDetailView: View {
+    @ObservedObject var model: AppModel
+    let game: GameItem
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                Text(game.name).font(.title2).bold()
+                Text(game.path).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                HStack {
+                    Button("Generate Diagnostic") { Task { await model.generateDiagnostic(for: game) } }
+                        .buttonStyle(.borderedProminent)
+                    Text("Static analysis only — no execution")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                GroupBox("File") {
+                    Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
+                        GridRow { Text("Size").foregroundStyle(.secondary); Text(bytes(game.sizeBytes)) }
+                        GridRow { Text("SHA-256").foregroundStyle(.secondary); Text(game.fingerprint).font(.system(.caption, design: .monospaced)).textSelection(.enabled) }
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }
+                if let dna = game.dna {
+                    GroupBox("Game DNA (initial)") {
+                        VStack(alignment: .leading, spacing: 8) {
+                            dnaRow("Format", dna["binary"]?["format"]?.stringValue)
+                            dnaRow("Arch", dna["binary"]?["arch"]?.stringValue)
+                            dnaRow("Subsystem", dna["binary"]?["subsystem"]?.stringValue)
+                            dnaRow("Engine", dna["engine"]?["name"]?.stringValue)
+                            dnaRow("Engine confidence", dna["engine"]?["confidence"]?.stringValue)
+                            dnaRow("Overall confidence", dna["confidence_overall"]?.stringValue)
+                            if let apis = dna["graphics_apis"]?.arrayValue, !apis.isEmpty {
+                                Text("Graphics APIs").font(.caption).foregroundStyle(.secondary)
+                                ForEach(Array(apis.enumerated()), id: \.offset) { _, api in
+                                    Text("• \(api["api"]?.stringValue ?? "?") \(api["version"]?.stringValue ?? "") (\(api["confidence"]?.stringValue ?? "?"))")
+                                        .font(.system(.body, design: .monospaced))
+                                }
+                            }
+                            if let deps = dna["dependencies"]?.arrayValue, !deps.isEmpty {
+                                Text("Dependencies (signals)").font(.caption).foregroundStyle(.secondary)
+                                ForEach(Array(deps.prefix(20).enumerated()), id: \.offset) { _, d in
+                                    Text("• \(d["name"]?.stringValue ?? "?") [\(d["kind"]?.stringValue ?? "?")]")
+                                        .font(.system(.caption, design: .monospaced))
+                                }
+                            }
+                            if let signals = dna["signals"]?.arrayValue, !signals.isEmpty {
+                                Text("Signals").font(.caption).foregroundStyle(.secondary)
+                                ForEach(Array(signals.enumerated()), id: \.offset) { _, s in
+                                    Text("• \(s["key"]?.stringValue ?? "?"): \(s["value"]?.stringValue ?? "?") (\(s["confidence"]?.stringValue ?? "?"))")
+                                        .font(.caption)
+                                }
+                            }
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    GroupBox("Raw DNA (JSON)") {
+                        ScrollView(.horizontal) {
+                            Text(dna.prettyPrinted())
+                                .font(.system(.caption, design: .monospaced))
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                } else {
+                    Text("No DNA available for this item.").foregroundStyle(.secondary)
+                }
+            }.padding()
+        }
+    }
+
+    func dnaRow(_ k: String, _ v: String?) -> some View {
+        HStack { Text(k).foregroundStyle(.secondary).frame(width: 140, alignment: .leading); Text(v ?? "Unknown").textSelection(.enabled) }
+    }
+}
+
+struct RuntimesView: View {
+    @ObservedObject var model: AppModel
+    var body: some View {
+        VStack(alignment: .leading) {
+            HStack {
+                Text("Runtime Manager").font(.title2).bold()
+                Spacer()
+                Button("Discover Runtimes") { Task { await model.refreshRuntimes() } }
+            }.padding()
+            if let runtimes = model.runtimes?["runtimes"]?.arrayValue {
+                if runtimes.isEmpty {
+                    ContentUnavailableView("No runtimes detected", systemImage: "shippingbox", description: Text("NOVA checked common locations for Wine/CrossOver/GPTK/Whisky. Install a supported runtime to enable future launch features."))
+                        .padding()
+                } else {
+                    List(runtimes.indices, id: \.self) { i in
+                        let r = runtimes[i]
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text(r["name"]?.stringValue ?? "Unknown").font(.headline)
+                                Spacer()
+                                Text(r["kind"]?.stringValue ?? "").font(.caption).padding(.horizontal, 8).padding(.vertical, 2).background(.quaternary).clipShape(Capsule())
+                            }
+                            Text(r["path"]?.stringValue ?? "").font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                            Text("Version: \(r["version"]?.stringValue ?? "unknown")  •  Confidence: \(r["confidence"]?.stringValue ?? "?")")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }.padding(.vertical, 4)
+                    }
+                }
+                if let checked = model.runtimes?["checked"]?.arrayValue {
+                    GroupBox("Checked locations") {
+                        ScrollView { VStack(alignment: .leading) {
+                            ForEach(Array(checked.enumerated()), id: \.offset) { _, c in
+                                Text(c.stringValue ?? "").font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
+                            }
+                        }.frame(maxWidth: .infinity, alignment: .leading) }
+                        .frame(maxHeight: 120)
+                    }.padding()
+                }
+            } else {
+                ContentUnavailableView("No runtime scan yet", systemImage: "shippingbox", description: Text("Run discovery to detect installed runtimes."))
+            }
+        }
+    }
+}
+
+struct ReportsView: View {
+    @ObservedObject var model: AppModel
+    var body: some View {
+        HSplitView {
+            VStack(alignment: .leading) {
+                HStack { Text("Compatibility Reports").font(.title2).bold(); Spacer(); Button("Refresh") { Task { await model.refreshReports() } } }
+                    .padding()
+                List(model.reports, selection: Binding(
+                    get: { model.selectedReport?["id"]?.stringValue },
+                    set: { id in model.selectedReport = model.reports.first(where: { $0.id == id })?.raw }
+                )) { r in
+                    VStack(alignment: .leading) {
+                        Text(r.gameName).font(.headline)
+                        HStack {
+                            Text(r.status).font(.caption)
+                            Text("•").foregroundStyle(.secondary)
+                            Text("confidence: \(r.confidence)").font(.caption).foregroundStyle(.secondary)
+                        }
+                    }.tag(r.id)
+                }
+            }.frame(minWidth: 320)
+
+            Group {
+                if let r = model.selectedReport {
+                    ReportDetailView(report: r)
+                } else {
+                    ContentUnavailableView("No report selected", systemImage: "doc.text", description: Text("Generate a diagnostic from a scanned game."))
+                }
+            }
+        }
+    }
+}
+
+struct ReportDetailView: View {
+    let report: JSONValue
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                Text(report["game_name"]?.stringValue ?? "Diagnostic Report").font(.title2).bold()
+                HStack {
+                    badge("Status: \(report["status"]?.stringValue ?? "Unknown")")
+                    badge("Confidence: \(report["confidence"]?.stringValue ?? "?")")
+                    badge(report["execution_tested"]?.boolValue == true ? "Execution tested" : "Not execution-tested")
+                }
+                GroupBox("Verdict") {
+                    Text(report["verdict"]?.stringValue ?? "").frame(maxWidth: .infinity, alignment: .leading)
+                }
+                if let rec = report["recommended_runtime"] {
+                    GroupBox("Recommended Runtime") {
+                        VStack(alignment: .leading) {
+                            Text(rec["value"]?.stringValue ?? "None").bold()
+                            Text(rec["reason"]?.stringValue ?? "").foregroundStyle(.secondary)
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                if let rec = report["recommended_graphics_backend"] {
+                    GroupBox("Recommended Graphics Backend") {
+                        VStack(alignment: .leading) {
+                            Text(rec["value"]?.stringValue ?? "None").bold()
+                            Text(rec["reason"]?.stringValue ?? "").foregroundStyle(.secondary)
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                if let blockers = report["blockers"]?.arrayValue, !blockers.isEmpty {
+                    GroupBox("Blockers") {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(Array(blockers.enumerated()), id: \.offset) { _, b in Text("• \(b.stringValue ?? "")") }
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                if let warnings = report["warnings"]?.arrayValue, !warnings.isEmpty {
+                    GroupBox("Warnings") {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(Array(warnings.enumerated()), id: \.offset) { _, w in Text("• \(w.stringValue ?? "")").foregroundStyle(.secondary) }
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                if let evidence = report["evidence"]?.arrayValue, !evidence.isEmpty {
+                    GroupBox("Evidence") {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(Array(evidence.enumerated()), id: \.offset) { _, e in Text("• \(e.stringValue ?? "")").font(.caption) }
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                GroupBox("Raw Report (JSON)") {
+                    ScrollView(.horizontal) {
+                        Text(report.prettyPrinted())
+                            .font(.system(.caption, design: .monospaced))
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+            }.padding()
+        }
+    }
+
+    func badge(_ text: String) -> some View {
+        Text(text).font(.caption).padding(.horizontal, 8).padding(.vertical, 4).background(.quaternary).clipShape(Capsule())
+    }
+}
+
+struct SettingsView: View {
+    @ObservedObject var model: AppModel
+    var body: some View {
+        Form {
+            Section("NOVA PLAY MVP") {
+                LabeledContent("Version", value: "0.1.0 (vertical slice)")
+                LabeledContent("Mode", value: "Local-first / Analysis-only")
+                LabeledContent("Core", value: model.status)
+            }
+            Section("Paths") {
+                LabeledContent("Core binary", value: CoreClient.resolveCorePath())
+                LabeledContent("DB (default)", value: NSHomeDirectory() + "/Library/Application Support/NovaPlay/nova-play.db")
+            }
+            Section("Safety") {
+                Text("NOVA PLAY does not disable SIP/Gatekeeper, does not bypass DRM/anti-cheat, does not modify system settings, and does not execute AI-generated shell commands.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Section("Limitations") {
+                Text("This MVP performs static analysis and runtime discovery only. It does not launch games, measure FPS, or claim verified compatibility.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .formStyle(.grouped)
+        .padding()
+    }
+}
+
+func bytes(_ value: Double?) -> String {
+    guard let value, value > 0 else { return "Unknown" }
+    let gb = value / 1024 / 1024 / 1024
+    if gb >= 1 { return String(format: "%.1f GB", gb) }
+    let mb = value / 1024 / 1024
+    return String(format: "%.0f MB", mb)
+}

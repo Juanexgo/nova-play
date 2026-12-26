@@ -1,0 +1,15 @@
+[package]
+name = "nova-game-intelligence"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+walkdir.workspace = true
+thiserror.workspace = true
+nova-game-dna = { path = "../nova-game-dna" }
+nova-security = { path = "../nova-security" }
