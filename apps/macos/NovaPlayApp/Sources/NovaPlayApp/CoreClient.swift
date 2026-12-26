@@ -130,16 +130,18 @@ actor CoreClient {
         let env = ProcessInfo.processInfo.environment
         if let p = env["NOVA_CORE_PATH"], !p.isEmpty { return p }
         let fm = FileManager.default
-        let cwd = fm.currentDirectoryPath
-        let candidates = [
-            cwd + "/target/debug/nova-core",
-            cwd + "/nova-play/target/debug/nova-core",
-            cwd + "/../target/debug/nova-core",
-            cwd + "/../../target/debug/nova-core",
-            NSHomeDirectory() + "/Portfolio/nova-play/target/debug/nova-core",
-        ]
-        for c in candidates { if fm.isExecutableFile(atPath: c) { return c } }
-        return candidates[0]
+        // Search upward from cwd for a Rust target build of nova-core.
+        var search: URL = URL(fileURLWithPath: fm.currentDirectoryPath)
+        while true {
+            let candidate = search.appendingPathComponent("target/debug/nova-core").path
+            if fm.isExecutableFile(atPath: candidate) { return candidate }
+            guard let parent = search.deletingLastPathComponent() as URL?,
+                  parent.path != search.path else { break }
+            search = parent
+        }
+        // Fallback to the known workspace location on this dev machine.
+        let fallback = NSHomeDirectory() + "/Portfolio/nova-play/target/debug/nova-core"
+        return fm.isExecutableFile(atPath: fallback) ? fallback : NSHomeDirectory() + "/nova-play/target/debug/nova-core"
     }
 }
 

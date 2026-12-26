@@ -432,14 +432,28 @@ struct ReportsView: View {
 
 struct ReportDetailView: View {
     let report: JSONValue
+    @State private var exportMessage: String? = nil
+    @State private var showExport = false
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
-                Text(report["game_name"]?.stringValue ?? "Diagnostic Report").font(.title2).bold()
+                HStack {
+                    Text(report["game_name"]?.stringValue ?? "Diagnostic Report").font(.title2).bold()
+                    Spacer()
+                    Button("Exportar JSON...") { Task { await exportReport() } }
+                        .buttonStyle(.bordered)
+                        .disabled(report.objectValue == nil)
+                }
                 HStack {
                     badge("Status: \(report["status"]?.stringValue ?? "Unknown")")
                     badge("Confidence: \(report["confidence"]?.stringValue ?? "?")")
                     badge(report["execution_tested"]?.boolValue == true ? "Execution tested" : "Not execution-tested")
+                }
+                if let exportMessage {
+                    Text(exportMessage)
+                        .font(.caption)
+                        .foregroundStyle(.green)
                 }
                 GroupBox("Verdict") {
                     Text(report["verdict"]?.stringValue ?? "").frame(maxWidth: .infinity, alignment: .leading)
@@ -490,6 +504,29 @@ struct ReportDetailView: View {
                     }
                 }
             }.padding()
+        }
+    }
+
+    @MainActor
+    func exportReport() async {
+        guard let dict = report.objectValue else { return }
+        do {
+            let data = try JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted, .sortedKeys])
+            let panel = NSSavePanel()
+            panel.allowedContentTypes = [.json]
+            panel.nameFieldStringValue = "NOVA-Report-\(report["id"]?.stringValue ?? "report").json"
+            panel.prompt = "Guardar"
+            let result = await withCheckedContinuation { cont in
+                panel.begin { response in
+                    cont.resume(returning: response)
+                }
+            }
+            if result == .OK, let url = panel.url {
+                try data.write(to: url, options: .atomic)
+                exportMessage = "Exportado en \(url.path)"
+            }
+        } catch {
+            exportMessage = "Error al exportar: \(error.localizedDescription)"
         }
     }
 
