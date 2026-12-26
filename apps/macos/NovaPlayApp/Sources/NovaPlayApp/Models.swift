@@ -105,6 +105,7 @@ struct GameItem: Identifiable {
 
 struct ReportItem: Identifiable {
     let id: String
+    let gameId: String?
     let status: String
     let confidence: String
     let gameName: String

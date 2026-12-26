@@ -111,8 +111,9 @@ final class AppModel: ObservableObject {
         guard let dna = game.dna else { error = "No Game DNA available for this item"; return }
         loading = true; error = nil; status = "Generating diagnostic for \(game.name)..."
         do {
-            // Pass dna directly; core will also store report
+            // Pass dna + game_id so the report is linked to the game in the library.
             let params: [String: Any] = [
+                "game_id": game.id,
                 "game_name": game.name,
                 "game_path": game.path,
                 "game_dna": try jsonObject(from: dna)
@@ -134,6 +135,7 @@ final class AppModel: ObservableObject {
                     guard let o = r.objectValue else { return nil }
                     return ReportItem(
                         id: o["id"]?.stringValue ?? UUID().uuidString,
+                        gameId: o["game_id"]?.stringValue,
                         status: o["status"]?.stringValue ?? "Unknown",
                         confidence: o["confidence"]?.stringValue ?? "?",
                         gameName: o["game_name"]?.stringValue ?? "Unknown",
@@ -330,6 +332,29 @@ struct GameDetailView: View {
                                         .font(.caption)
                                 }
                             }
+                            if let imports = dna["imports"]?.arrayValue, !imports.isEmpty {
+                                Text("PE Import DLLs (sample)").font(.caption).foregroundStyle(.secondary)
+                                ForEach(Array(imports.prefix(10).enumerated()), id: \.offset) { _, imp in
+                                    let dll = imp["dll"]?.stringValue ?? "?"
+                                    let count = imp["function_count"]?.doubleValue ?? 0
+                                    Text("• \(dll) (\(Int(count)) imported functions)")
+                                        .font(.system(.caption, design: .monospaced))
+                                }
+                            }
+                            if let hints = dna["launch_hints"]?.arrayValue, !hints.isEmpty {
+                                Text("Launch hints").font(.caption).foregroundStyle(.secondary)
+                                ForEach(Array(hints.prefix(10).enumerated()), id: \.offset) { _, h in
+                                    Text("• \(h["key"]?.stringValue ?? "?") = \(h["value"]?.stringValue ?? "?")")
+                                        .font(.system(.caption, design: .monospaced))
+                                }
+                            }
+                            if let cfgs = dna["config_files"]?.arrayValue, !cfgs.isEmpty {
+                                Text("Config files").font(.caption).foregroundStyle(.secondary)
+                                ForEach(Array(cfgs.prefix(10).enumerated()), id: \.offset) { _, c in
+                                    Text("• \(c["kind"]?.stringValue ?? "?") — \(c["path"]?.stringValue ?? "")")
+                                        .font(.system(.caption, design: .monospaced))
+                                }
+                            }
                         }.frame(maxWidth: .infinity, alignment: .leading)
                     }
                     GroupBox("Raw DNA (JSON)") {
@@ -342,6 +367,34 @@ struct GameDetailView: View {
                     }
                 } else {
                     Text("No DNA available for this item.").foregroundStyle(.secondary)
+                }
+
+                // Diagnósticos previos vinculados a este juego
+                let gameReports = model.reports.filter { $0.gameId == game.id }
+                if !gameReports.isEmpty {
+                    GroupBox("Diagnósticos previos para este juego") {
+                        VStack(alignment: .leading, spacing: 8) {
+                            ForEach(Array(gameReports.enumerated()), id: \.offset) { _, r in
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack {
+                                        Text(r.status).font(.caption).bold()
+                                        Spacer()
+                                        Text("confidence: \(r.confidence)").font(.caption2).foregroundStyle(.secondary)
+                                    }
+                                    Text(r.createdAt).font(.caption2).foregroundStyle(.secondary)
+                                    Button("Ver reporte") {
+                                        model.selectedReport = r.raw
+                                        model.selectedPage = .reports
+                                    }
+                                    .font(.caption)
+                                    .buttonStyle(.plain)
+                                }
+                                .padding(.vertical, 4)
+                                .background(.quaternary.opacity(0.3))
+                                .cornerRadius(6)
+                            }
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                    }
                 }
             }.padding()
         }

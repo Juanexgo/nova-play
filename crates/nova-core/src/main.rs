@@ -3,7 +3,7 @@ use nova_compatibility::generate as generate_report;
 use nova_game_intelligence::scan_folder;
 use nova_hardware::collect as collect_hardware;
 use nova_ipc::{parse_request, Response, PROTOCOL_VERSION};
-use nova_runtime::discover as discover_runtimes;
+use nova_runtime::{discover as discover_runtimes, probe_backends};
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use std::fs;
@@ -117,6 +117,7 @@ fn handle_request(state: &mut AppState, req: &nova_ipc::Request) -> Response {
         })),
         "hardware.getProfile" => handle_hardware(&state.db),
         "runtimes.discover" => handle_runtimes(&state.db),
+        "runtimes.probe_backends" => handle_probe_backends(&state.db),
         "games.scanFolder" => handle_scan(&state.db, &req.params),
         "diagnostics.generate" => handle_diagnostics(&state.db, &req.params),
         "reports.list" => handle_reports_list(&state.db),
@@ -154,6 +155,14 @@ fn handle_runtimes(db: &Connection) -> Result<Value, (String, String, Option<Val
     }
     audit(db, "runtimes.discover", None, json!({"count": report.runtimes.len()}));
     serde_json::to_value(report).map_err(|e| ("SERIALIZE_ERROR".into(), e.to_string(), None))
+}
+
+fn handle_probe_backends(db: &Connection) -> Result<Value, (String, String, Option<Value>)> {
+    let runtimes = latest_runtimes(db).unwrap_or_else(|| discover_runtimes().runtimes);
+    let probes = probe_backends(&runtimes);
+    let probes_value: Vec<Value> = probes.into_iter().map(|p| serde_json::to_value(p).unwrap_or(json!({}))).collect();
+    audit(db, "runtimes.probe_backends", None, json!({"count": probes_value.len()}));
+    Ok(json!({"probes": probes_value}))
 }
 
 fn handle_scan(db: &Connection, params_val: &Value) -> Result<Value, (String, String, Option<Value>)> {

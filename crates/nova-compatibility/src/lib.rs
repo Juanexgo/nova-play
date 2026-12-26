@@ -3,6 +3,7 @@ use nova_game_dna::GameDna;
 use nova_hardware::HardwareProfile;
 use nova_runtime::RuntimeInstallation;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -54,6 +55,20 @@ pub fn generate(game_name: &str, game_path: &str, dna: &GameDna, hw: &HardwarePr
     evidence.push(format!("macOS {} ({})", hw.os.version, hw.os.build));
     evidence.push(format!("Runtimes detected: {}", runtimes.len()));
 
+    // PE import evidence.
+    if !dna.imports.is_empty() {
+        let top_dlls: Vec<String> = dna.imports.iter().take(5).map(|e| e.dll.clone()).collect();
+        evidence.push(format!("PE import DLLs (sample): {}", top_dlls.join(", ")));
+        let total_funcs: usize = dna.imports.iter().map(|e| e.function_count).sum();
+        evidence.push(format!("Total imported functions (sampled): {}", total_funcs));
+    }
+
+    // Launch hints evidence.
+    if !dna.launch_hints.is_empty() {
+        let hints: Vec<String> = dna.launch_hints.iter().take(5).map(|h| format!("{}={}", h.key, h.value)).collect();
+        evidence.push(format!("Launch hints (sample): {}", hints.join("; ")));
+    }
+
     // Arch checks
     if dna.binary.arch == "x86" {
         warnings.push("32-bit (x86) executable: compatibility on modern macOS is limited and depends on runtime support.".into());
@@ -76,6 +91,13 @@ pub fn generate(game_name: &str, game_path: &str, dna: &GameDna, hw: &HardwarePr
         }
     }
 
+    // Collect available backends from detected runtimes (static declaration).
+    let available_backends: HashSet<String> = runtimes.iter()
+        .flat_map(|r| r.graphics_backends.iter())
+        .filter(|b| !b.is_empty() && b.as_str() != "unknown" && b.as_str() != "d3dmetal_maybe")
+        .cloned()
+        .collect();
+
     // Graphics backend recommendation
     let has_dx12 = dna.graphics_apis.iter().any(|a| a.api == "DirectX" && a.version.as_deref() == Some("12"));
     let has_dx11 = dna.graphics_apis.iter().any(|a| a.api == "DirectX" && a.version.as_deref() == Some("11"));
@@ -83,11 +105,25 @@ pub fn generate(game_name: &str, game_path: &str, dna: &GameDna, hw: &HardwarePr
     let has_vulkan = dna.graphics_apis.iter().any(|a| a.api == "Vulkan");
 
     let recommended_graphics_backend = if has_dx12 {
-        Some(Recommendation { value: "D3DMetal / vkd3d-proton (runtime-dependent)".into(), reason: "DX12 detected; requires a runtime with DX12 translation path. Not verified.".into(), confidence: "low".into() })
+        if available_backends.contains("d3dmetal") || available_backends.contains("dxvk") {
+            Some(Recommendation { value: "D3DMetal or DXVK (declared by detected runtime)".into(), reason: "DX12 detected; a detected runtime declares D3DMetal/DXVK. Not verified by execution.".into(), confidence: "medium".into() })
+        } else {
+            Some(Recommendation { value: "D3DMetal / vkd3d-proton (runtime-dependent)".into(), reason: "DX12 detected; requires a runtime with DX12 translation path. Not verified.".into(), confidence: "low".into() })
+        }
     } else if has_dx11 {
-        Some(Recommendation { value: "DXVK or D3DMetal (runtime-dependent)".into(), reason: "DX11 detected; DXVK is commonly used, D3DMetal may be available in GPTK/CrossOver. Not verified.".into(), confidence: "low".into() })
+        if available_backends.contains("dxvk") {
+            Some(Recommendation { value: "DXVK (declared by detected runtime)".into(), reason: "DX11 detected; DXVK declared by a detected runtime. Not verified by execution.".into(), confidence: "medium".into() })
+        } else if available_backends.contains("d3dmetal") {
+            Some(Recommendation { value: "D3DMetal (declared by detected runtime)".into(), reason: "DX11 detected; D3DMetal declared by a detected runtime. Not verified by execution.".into(), confidence: "medium".into() })
+        } else {
+            Some(Recommendation { value: "DXVK or D3DMetal (runtime-dependent)".into(), reason: "DX11 detected; DXVK is commonly used, D3DMetal may be available in GPTK/CrossOver. Not verified.".into(), confidence: "low".into() })
+        }
     } else if has_dx9 {
-        Some(Recommendation { value: "WineD3D or DXVK".into(), reason: "DX9 detected; WineD3D/DXVK may be viable depending on title. Not verified.".into(), confidence: "low".into() })
+        if available_backends.contains("wined3d") {
+            Some(Recommendation { value: "WineD3D (declared by detected runtime)".into(), reason: "DX9 detected; WineD3D declared by a detected runtime. Not verified by execution.".into(), confidence: "medium".into() })
+        } else {
+            Some(Recommendation { value: "WineD3D or DXVK".into(), reason: "DX9 detected; WineD3D/DXVK may be viable depending on title. Not verified.".into(), confidence: "low".into() })
+        }
     } else if has_vulkan {
         Some(Recommendation { value: "MoltenVK / Vulkan-capable runtime".into(), reason: "Vulkan import detected; viability depends on MoltenVK/runtime support. Not verified.".into(), confidence: "low".into() })
     } else {
