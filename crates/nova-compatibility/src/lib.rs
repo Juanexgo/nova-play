@@ -198,7 +198,7 @@ mod tests {
             executable: ExecutableInfo { path: "/g/game.exe".into(), file_name: "game.exe".into(), sha256: "abc".into(), size_bytes: 100 },
             binary: BinaryInfo { format: "PE32+".into(), arch: "x86_64".into(), subsystem: "windows_gui".into(), is_pe: true },
             engine: EngineHint { name: "Unity".into(), confidence: "high".into(), evidence: vec!["UnityPlayer.dll".into()] },
-            graphics_apis: vec![], dependencies: vec![], config_files: vec![], signals: vec![], confidence_overall: "medium".into(), analyzed_at: "now".into()
+            graphics_apis: vec![], dependencies: vec![], imports: vec![], config_files: vec![], launch_hints: vec![], signals: vec![], confidence_overall: "medium".into(), analyzed_at: "now".into()
         }
     }
 
