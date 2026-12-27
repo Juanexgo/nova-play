@@ -20,3 +20,6 @@ nova-game-intelligence = { path = "../nova-game-intelligence" }
 nova-runtime = { path = "../nova-runtime" }
 nova-compatibility = { path = "../nova-compatibility" }
 nova-security = { path = "../nova-security" }
+nova-performance = { path = "../nova-performance" }
+nova-autolab = { path = "../nova-autolab" }
+nova-adaptive = { path = "../nova-adaptive" }

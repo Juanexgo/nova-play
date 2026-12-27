@@ -406,6 +406,33 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
+name = "nova-adaptive"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "nova-compatibility",
+ "nova-game-dna",
+ "nova-hardware",
+ "nova-performance",
+ "nova-runtime",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "uuid",
+]
+
+[[package]]
+name = "nova-autolab"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "nova-performance",
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
 name = "nova-compatibility"
 version = "0.1.0"
 dependencies = [
@@ -424,11 +451,14 @@ dependencies = [
  "chrono",
  "env_logger",
  "log",
+ "nova-adaptive",
+ "nova-autolab",
  "nova-compatibility",
  "nova-game-dna",
  "nova-game-intelligence",
  "nova-hardware",
  "nova-ipc",
+ "nova-performance",
  "nova-runtime",
  "nova-security",
  "rusqlite",
@@ -477,6 +507,16 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "nova-performance"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "uuid",
 ]
 
 [[package]]

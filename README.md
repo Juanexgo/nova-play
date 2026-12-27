@@ -2,48 +2,89 @@
 
 **Intelligent Adaptive Gaming & Compatibility Platform for macOS**
 
-NOVA PLAY is a local-first, evidence-driven platform to analyze Windows games, understand Mac hardware, detect compatibility runtimes, and generate technical compatibility diagnostics.
+NOVA PLAY is a local-first, evidence-driven platform to analyze Windows games, understand Mac hardware, detect compatibility runtimes, generate technical compatibility diagnostics, compare measured benchmark configurations (AutoLab), and record reversible rule-based optimization proposals (Performance Autopilot).
 
-> Status: early MVP vertical slice (analysis/diagnostics foundation). It does **not** promise universal compatibility and does **not** fabricate benchmarks.
+> Status: early alpha (vertical slice + AutoLab + Performance Autopilot core). It does **not** promise universal compatibility, does **not** launch games yet, and does **not** fabricate benchmarks or performance deltas.
 
-## What the MVP does
+## What it does today
 
 - Detects real Mac hardware profile (CPU/GPU/RAM/OS/Metal/power/disk).
 - Scans a user-selected folder for Windows `.exe` games.
-- Extracts initial Game DNA (PE arch, SHA-256 fingerprint, import/API/engine heuristics).
-- Discovers installed compatibility runtimes (Wine/CrossOver/GPTK/Whisky) best-effort.
-- Generates a local Compatibility Passport draft with evidence and confidence.
-- Stores results locally in SQLite.
+- Extracts Game DNA: PE arch/subsystem, SHA-256 fingerprint, bounded PE import table parsing, engine heuristics (Unity/Unreal/Godot/GameMaker/Source/Ren'Py/Construct/RPG Maker), INI launch hints, config files.
+- Discovers installed compatibility runtimes (Wine/CrossOver/GPTK/Whisky) and probes their declared graphics backends.
+- Generates a local Compatibility Passport draft with evidence, confidence, and linked `game_id`; exports JSON.
+- **AutoLab**: persisted experiments and configurations (`Draft → Running → Completed`), imported measured benchmark results with snapshot aggregation (avg/1% lows/frame time/memory/stutters), and A/B comparisons with FPS/frame-time/memory deltas and winner.
+- **Performance Autopilot**: deterministic rule-based proposals (low memory, low FPS, stutter/shader cache, battery, anti-cheat guard) with policy validation, apply/validate/revert records, and measured FPS delta only against a stored baseline result.
+- Stores everything locally in SQLite and writes an audit log for mutating operations.
+- macOS SwiftUI app with pages: Home, Game Library, Runtimes, Reports, AutoLab, Autopilot, Settings.
 
-## What the MVP does NOT do
+## What it does NOT do (yet)
 
-- Launch games.
-- Install or bundle third-party runtimes.
-- Measure FPS/frame time.
-- Bypass DRM/anti-cheat.
-- Modify macOS system protections.
+- Launch games or install runtimes.
+- Measure FPS/frame time itself: benchmark results must be imported as measured JSON (from a real measurement source); payloads without measured data are rejected.
+- Fabricate benchmark numbers or optimization improvements: missing baselines produce `null` deltas.
+- Apply changes to macOS, game files, or runtime settings: Autopilot records proposals/records only.
+- Bypass DRM/anti-cheat or modify macOS security protections.
 
 ## Repo structure
 
-See `docs/architecture/ARCHITECTURE.md` and the monorepo layout (`apps/`, `crates/`, `docs/`, ...).
+See `docs/architecture/ARCHITECTURE.md` for the full architecture and `docs/architecture/DATA_MODEL.md` for entities and SQLite tables.
+
+- `crates/nova-core` — Rust core binary + IPC handlers + SQLite persistence
+- `crates/nova-hardware`, `nova-game-dna`, `nova-game-intelligence`, `nova-runtime`, `nova-compatibility`, `nova-security`, `nova-ipc`
+- `crates/nova-performance`, `nova-autolab`, `nova-adaptive` — Phase 4/5 models, aggregation, experiments, autopilot
+- `apps/macos/NovaPlayApp` — SwiftUI macOS app (SwiftPM)
+- `scripts/verify_autolab_e2e.py` — isolated-DB end-to-end verification for AutoLab + Autopilot
+- `docs/` — audit, PRD, architecture, data model, security, roadmap, ADRs
 
 ## Prerequisites
 
-- macOS on Apple Silicon (Intel support planned/architected, not primary MVP target)
+- macOS 14+ on Apple Silicon (Intel support planned/architected, not primary target)
 - Xcode 26+ / Swift 6 toolchain
 - Rust toolchain (`cargo`, `rustc`) — install via https://rustup.rs
 
-## Build (core)
+## Build & test (core)
 
 ```bash
 cd nova-play
 PATH="$HOME/.cargo/bin:$PATH" cargo test --workspace
 PATH="$HOME/.cargo/bin:$PATH" cargo build -p nova-core
+python3 scripts/verify_autolab_e2e.py
 ```
 
-## Build (macOS app)
+The E2E script uses an isolated temporary SQLite DB (`NOVA_E2E_DB` to override) and runs each IPC call in a separate `nova-core` process, matching how the app uses the core.
 
-Open `apps/macos/NovaPlayApp` in Xcode or build with `swift build`/`xcodebuild` once the app package is generated.
+## Build & run (macOS app)
+
+```bash
+cd apps/macos/NovaPlayApp
+swift build
+NOVA_CORE_PATH=../../../target/debug/nova-core swift run
+```
+
+The app resolves `nova-core` via `NOVA_CORE_PATH`, by searching upward from the working directory for `target/debug/nova-core`, or a known dev fallback.
+
+### Importing benchmark results in AutoLab
+
+Benchmark results are JSON objects with measured data, e.g.:
+
+```json
+{
+  "graphics_backend": "dxvk",
+  "game_id": "your-game-id",
+  "hardware_snapshot_id": "your-hardware-id",
+  "duration_seconds": 300,
+  "snapshots": [
+    {"id": "s1", "fps_average": 46.5, "frame_time_avg_ms": 21.5, "cpu_utilization_percent": 55.0, "memory_used_bytes": 6442450944},
+    {"id": "s2", "fps_average": 48.0, "frame_time_avg_ms": 20.8, "cpu_utilization_percent": 54.0, "memory_used_bytes": 6442450944}
+  ],
+  "measurement_methodology": "frame_time_capture",
+  "source": "external-measurement",
+  "confidence": "low"
+}
+```
+
+`experiment_id` is filled automatically by the app. NOVA aggregates averages, percentiles, max memory, and stutters from the snapshots.
 
 ## Docs
 
@@ -54,7 +95,10 @@ Open `apps/macos/NovaPlayApp` in Xcode or build with `swift build`/`xcodebuild` 
 - `docs/architecture/SECURITY.md`
 - `docs/development/ROADMAP.md`
 - `docs/development/MVP.md`
+- `docs/adr/0001-ipc-stdio-json.md`
+- `docs/adr/0002-storage-sqlite.md`
+- `docs/adr/0003-autolab-autopilot.md`
 
 ## Principles
 
-Local-first. Privacy-first. Evidence-driven. Hardware-aware. Reversible. Secure-by-design.
+Local-first. Privacy-first. Evidence-driven. Hardware-aware. Reversible. Secure-by-design. Observable. Reproducible.

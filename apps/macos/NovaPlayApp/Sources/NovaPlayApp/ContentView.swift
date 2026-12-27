@@ -6,6 +6,8 @@ enum NavPage: String, CaseIterable, Identifiable {
     case library = "Game Library"
     case runtimes = "Runtimes"
     case reports = "Reports"
+    case lab = "AutoLab"
+    case autopilot = "Autopilot"
     case settings = "Settings"
     var id: String { rawValue }
     var icon: String {
@@ -14,6 +16,8 @@ enum NavPage: String, CaseIterable, Identifiable {
         case .library: return "gamecontroller"
         case .runtimes: return "shippingbox"
         case .reports: return "doc.text.magnifyingglass"
+        case .lab: return "flask"
+        case .autopilot: return "gauge.with.dots.needle.67percent"
         case .settings: return "gearshape"
         }
     }
@@ -34,8 +38,20 @@ final class AppModel: ObservableObject {
     @Published var error: String? = nil
     @Published var loading = false
     @Published var scanPath: String = ""
+    // AutoLab
+    @Published var experiments: [JSONValue] = []
+    @Published var selectedExperimentID: String? = nil
+    @Published var lastComparison: JSONValue? = nil
+    // Performance Autopilot
+    @Published var pendingProposals: [JSONValue] = []
+    @Published var optimizationRecords: [JSONValue] = []
+    @Published var selectedReportForAnalysis: String? = nil
+    @Published var selectedBaselineResultID: String? = nil
 
     var selectedGame: GameItem? { games.first { $0.id == selectedGameID } }
+    var selectedExperiment: JSONValue? {
+        experiments.first { $0["id"]?.stringValue == selectedExperimentID }
+    }
 
     func boot() async {
         loading = true; error = nil; status = "Starting nova-core..."
@@ -47,6 +63,8 @@ final class AppModel: ObservableObject {
             await refreshHardware()
             await refreshRuntimes()
             await refreshReports()
+            await refreshExperiments()
+            await refreshAutopilot()
         } catch {
             self.error = error.localizedDescription
             status = "Core unavailable"
@@ -144,6 +162,7 @@ final class AppModel: ObservableObject {
                     )
                 }
             }
+            ensureAutopilotDefaults()
         } catch { /* non-fatal */ }
     }
 
@@ -189,6 +208,8 @@ struct ContentView: View {
         case .library: LibraryView(model: model)
         case .runtimes: RuntimesView(model: model)
         case .reports: ReportsView(model: model)
+        case .lab: AutoLabView(model: model)
+        case .autopilot: AutopilotView(model: model)
         case .settings: SettingsView(model: model)
         }
     }
@@ -234,7 +255,8 @@ struct HomeView: View {
                         Text("Games scanned: \(model.games.count)")
                         Text("Runtimes detected: \(model.runtimes?["runtimes"]?.arrayValue?.count ?? 0)")
                         Text("Reports: \(model.reports.count)")
-                        Text("Execution tests: none (MVP is analysis-only)")
+                        Text("Experiments: \(model.experiments.count)  •  Optimization records: \(model.optimizationRecords.count)")
+                        Text("Benchmarks: only imported/measured data — never synthetic. Execution tests: none")
                             .foregroundStyle(.secondary)
                     }.frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -592,9 +614,9 @@ struct SettingsView: View {
     @ObservedObject var model: AppModel
     var body: some View {
         Form {
-            Section("NOVA PLAY MVP") {
-                LabeledContent("Version", value: "0.1.0 (vertical slice)")
-                LabeledContent("Mode", value: "Local-first / Analysis-only")
+            Section("NOVA PLAY") {
+                LabeledContent("Version", value: "0.2.0 (AutoLab + Autopilot)")
+                LabeledContent("Mode", value: "Local-first / Evidence-driven")
                 LabeledContent("Core", value: model.status)
             }
             Section("Paths") {
@@ -606,7 +628,7 @@ struct SettingsView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section("Limitations") {
-                Text("This MVP performs static analysis and runtime discovery only. It does not launch games, measure FPS, or claim verified compatibility.")
+                Text("NOVA does not launch games or measure FPS itself yet. AutoLab only stores benchmark results imported from real measurements, and Performance Autopilot records reversible proposals without modifying system settings.")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }

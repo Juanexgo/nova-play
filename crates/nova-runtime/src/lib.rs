@@ -336,12 +336,12 @@ mod tests {
 
     #[test]
     fn dedupe_by_path() {
-        let mut rt1 = RuntimeInstallation {
+        let rt1 = RuntimeInstallation {
             id: "a".into(), kind: "wine".into(), name: "wine".into(), path: "/same/path".into(),
             version: None, arch_support: vec![], graphics_backends: vec![],
             detected_at: "".into(), source: "".into(), confidence: "".into(), notes: vec![],
         };
-        let mut rt2 = RuntimeInstallation {
+        let rt2 = RuntimeInstallation {
             id: "b".into(), kind: "wine".into(), name: "wine2".into(), path: "/same/path".into(),
             version: None, arch_support: vec![], graphics_backends: vec![],
             detected_at: "".into(), source: "".into(), confidence: "".into(), notes: vec![],

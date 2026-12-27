@@ -9,6 +9,9 @@ members = [
   "crates/nova-runtime",
   "crates/nova-compatibility",
   "crates/nova-security",
+  "crates/nova-performance",
+  "crates/nova-autolab",
+  "crates/nova-adaptive",
 ]
 
 [workspace.package]

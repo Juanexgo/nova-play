@@ -8,21 +8,35 @@ use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompatibilityReport {
+    #[serde(default)]
     pub id: String,
     pub game_name: String,
     pub game_path: String,
+    #[serde(default)]
     pub game_dna_id: String,
+    #[serde(default)]
     pub hardware_snapshot_id: String,
+    #[serde(default)]
     pub status: String,
+    #[serde(default)]
     pub verdict: String,
+    #[serde(default)]
     pub confidence: String,
+    #[serde(default)]
     pub recommended_runtime: Option<Recommendation>,
+    #[serde(default)]
     pub recommended_graphics_backend: Option<Recommendation>,
+    #[serde(default)]
     pub recommended_profile: String,
+    #[serde(default)]
     pub blockers: Vec<String>,
+    #[serde(default)]
     pub warnings: Vec<String>,
+    #[serde(default)]
     pub evidence: Vec<String>,
+    #[serde(default)]
     pub execution_tested: bool,
+    #[serde(default)]
     pub created_at: String,
 }
 

@@ -86,17 +86,21 @@ Modular, local-first, evidence-driven system with a **SwiftUI macOS app** (prese
 - No install, no launch in MVP.
 
 ### Adaptive Runtime (`crates/nova-adaptive`)
-- MVP: rule-based recommendation engine (deterministic).
-- Input: GameDNA + HardwareProfile + available runtimes.
-- Output: recommended runtime/backend/profile + rationale + confidence + risks.
-- No automatic system changes.
+- Rule-based, deterministic recommendation engine.
+- Input: CompatibilityReport (warnings/blockers) + baseline `BenchmarkResult`.
+- Output: `OptimizationProposal`s with category, profile, rationale, expected impact, confidence, risk, applicability notes, and reversible `ProposedChange`s.
+- Policy validation rejects non-applicable proposals and high-risk/low-confidence proposals.
+- Records only: applying creates an `OptimizationRecord`; NOVA does not modify system or game settings in this phase.
+- Validation computes a real FPS delta only when the baseline result is stored; otherwise the delta stays `null`.
 
-### AutoLab (`crates/nova-autolab`) / Benchmark (`crates/nova-benchmark`)
-- MVP: schema + report storage only; no fake benchmarks.
-- Future: controlled test runs with real measurement.
+### AutoLab (`crates/nova-autolab`)
+- Persisted experiments (`Draft → Running → Completed`), configurations, benchmark results, and A/B comparisons in SQLite via `nova-core`.
+- `nova-performance` holds `PerformanceSnapshot` / `BenchmarkResult` models and snapshot aggregation (averages, percentiles, max memory, stutter threshold).
+- Benchmark data is measured input only: imported JSON with snapshots/metrics; payloads without measured data are rejected. A real in-app runner remains future work and requires a runnable runtime/game.
+- A/B comparisons require completed results and configurations belonging to the experiment; deltas are `(B - A) / A * 100` for FPS, frame time, and memory.
 
 ### Performance (`crates/nova-performance`)
-- MVP: session/report model. Real-time metrics only when a measured source exists.
+- Benchmark snapshot/result model and aggregation. Real-time metrics only when a measured source exists.
 
 ### Failure Intelligence (`crates/nova-failure-intelligence`)
 - MVP: rule-based classification from known error strings/log patterns.
@@ -124,6 +128,8 @@ Modular, local-first, evidence-driven system with a **SwiftUI macOS app** (prese
 6. User selects a game → app calls `diagnostics.generate`.
 7. Core loads Game DNA + hardware + runtime discovery → deterministic rules produce Compatibility Passport draft → stores report → returns it.
 8. UI renders report with evidence/confidence labels.
+9. User creates an AutoLab experiment, adds configurations, imports measured benchmark results (JSON), and compares two results (A/B deltas + winner stored in SQLite).
+10. User selects a saved report + stored baseline result in Performance Autopilot → proposals persisted as the latest pending batch → apply creates a reversible record → validate against an imported post-change result (real delta only if baseline stored) → revert restores the record state.
 
 ## 4. IPC design (MVP)
 
@@ -145,12 +151,18 @@ Event (core -> app):
 {"event":"scan.progress","version":"1.0","payload":{"scanned":12,"found":3}}
 ```
 
-Methods (MVP): `core.ping`, `core.getInfo`, `hardware.getProfile`, `runtimes.discover`, `games.scanFolder`, `games.getDNA`, `diagnostics.generate`, `reports.list`, `reports.get`.
+Methods (MVP): `core.ping`, `core.getInfo`, `hardware.getProfile`, `runtimes.discover`, `runtimes.probe_backends`, `games.scanFolder`, `diagnostics.generate`, `reports.list`, `reports.get`.
+
+Methods (Phase 4 — AutoLab): `autolab.create_experiment`, `autolab.add_configuration`, `autolab.start_experiment`, `autolab.add_result`, `autolab.complete_experiment`, `autolab.list_experiments`, `autolab.get_experiment`, `autolab.compare_ab`.
+
+Methods (Phase 5 — Performance Autopilot): `adaptive.analyze_and_propose`, `adaptive.apply_proposal`, `adaptive.validate_optimization`, `adaptive.revert_optimization`, `adaptive.get_records`, `adaptive.pending_proposals`.
+
+All state is persisted in SQLite; every `nova-core` invocation is stateless across processes. Mutating methods write `audit_log` entries and return typed error codes (`NOT_FOUND`, `INVALID_PARAMS`, `INVALID_STATE`, `NOT_APPLICABLE`, ...).
 
 ## 5. Storage
 
-SQLite DB at `~/Library/Application Support/NovaPlay/nova-play.db`.
-Migrations versioned in code. Tables: `hardware_snapshots`, `games`, `game_dna`, `runtimes`, `compatibility_reports`, `audit_log`.
+SQLite DB at `~/Library/Application Support/NovaPlay/nova-play.db` (override with `NOVA_DB_PATH` for tests).
+Migrations versioned in code. Tables: `hardware_snapshots`, `games`, `game_dna`, `runtimes`, `reports`, `audit_log`, plus Phase 4/5 tables `experiments`, `experiment_configurations`, `benchmark_results`, `ab_comparisons`, `optimization_records`, `optimization_proposals` (see `DATA_MODEL.md`).
 
 ## 6. Security model
 
@@ -168,11 +180,13 @@ Migrations versioned in code. Tables: `hardware_snapshots`, `games`, `game_dna`,
 - IPC methods versioned; unknown fields ignored.
 - AI provider is a trait behind policy engine (Phase 6).
 
-## 8. Known limitations (MVP)
+## 8. Known limitations
 
 - No actual game launching.
-- No real FPS measurement.
+- No built-in FPS/frame-time capture or benchmark runner yet: AutoLab ingests measured results supplied as JSON.
+- Performance Autopilot only records proposals/records; it does not modify system or game files, so "revert" restores the record state rather than changing external configuration.
+- Optimization validation can only compute a real delta when the baseline benchmark result is stored in SQLite.
 - GPU metrics limited to what public APIs expose.
-- Game DNA heuristics may miss/ misidentify engines; confidence is shown.
+- Game DNA heuristics may miss/misidentify engines; confidence is shown.
 - Runtime discovery is best-effort (paths/versions vary).
 - Not notarized/distributed; developer build only.
