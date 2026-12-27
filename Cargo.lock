@@ -414,7 +414,6 @@ dependencies = [
  "nova-hardware",
  "nova-runtime",
  "serde",
- "serde_json",
  "uuid",
 ]
 
@@ -458,8 +457,6 @@ dependencies = [
  "nova-game-dna",
  "nova-security",
  "serde",
- "serde_json",
- "thiserror",
  "uuid",
  "walkdir",
 ]
