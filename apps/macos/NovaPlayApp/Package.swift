@@ -8,6 +8,7 @@ let package = Package(
         .executableTarget(
             name: "NovaPlayApp",
             path: "Sources/NovaPlayApp"
-        )
+        ),
+        .testTarget(name: "NovaPlayAppTests", dependencies: ["NovaPlayApp"])
     ]
 )

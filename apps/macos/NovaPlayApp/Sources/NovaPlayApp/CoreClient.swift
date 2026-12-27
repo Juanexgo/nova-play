@@ -1,12 +1,17 @@
 import Foundation
 
 actor CoreClient {
+    private let corePathOverride: String?
     private var process: Process?
     private var stdinPipe: Pipe?
-    private var stdoutPipe: Pipe?
+    private var sessionID: UUID?
     private var buffer = Data()
     private var pending: [String: CheckedContinuation<IPCResponse, Error>] = [:]
     private var readerTask: Task<Void, Never>?
+
+    init(corePath: String? = nil) {
+        self.corePathOverride = corePath
+    }
 
     enum CoreError: LocalizedError {
         case notStarted
@@ -30,61 +35,73 @@ actor CoreClient {
 
     func start() throws {
         if process?.isRunning == true { return }
-        let corePath = Self.resolveCorePath()
+        if sessionID != nil { finishSession(error: CoreError.coreExited) }
+        let corePath = corePathOverride ?? Self.resolveCorePath()
         guard FileManager.default.isExecutableFile(atPath: corePath) else {
             throw CoreError.coreNotFound(corePath)
         }
-
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: corePath)
         proc.environment = ProcessInfo.processInfo.environment
-
         let inPipe = Pipe()
         let outPipe = Pipe()
-        let errPipe = Pipe()
         proc.standardInput = inPipe
         proc.standardOutput = outPipe
-        proc.standardError = errPipe
-
+        // Forward diagnostics without leaving an unread pipe.
+        proc.standardError = FileHandle.standardError
         try proc.run()
 
-        self.process = proc
-        self.stdinPipe = inPipe
-        self.stdoutPipe = outPipe
-        self.buffer = Data()
-
+        let id = UUID()
+        sessionID = id
+        process = proc
+        stdinPipe = inPipe
+        buffer = Data()
         let handle = outPipe.fileHandleForReading
-        readerTask = Task { [weak self] in
-            do {
-                for try await byte in handle.bytes {
-                    await self?.consume(byte: byte)
-                }
-            } catch {
-                // stream ended
+        readerTask = Task.detached { [weak self] in
+            while !Task.isCancelled {
+                let chunk = handle.availableData
+                if chunk.isEmpty { break }
+                await self?.consume(chunk, session: id)
             }
-            await self?.finishAllWithExit()
+            await self?.readerFinished(session: id)
         }
     }
 
-    private func consume(byte: UInt8) {
-        if byte == 10 { // newline
-            let line = buffer
-            buffer = Data()
-            guard !line.isEmpty else { return }
-            guard let resp = try? JSONDecoder().decode(IPCResponse.self, from: line) else { return }
-            if let cont = pending.removeValue(forKey: resp.id) {
-                cont.resume(returning: resp)
+    private func consume(_ chunk: Data, session: UUID) {
+        guard sessionID == session else { return }
+        buffer.append(chunk)
+        while let newline = buffer.firstIndex(of: 10) {
+            let line = Data(buffer[..<newline])
+            buffer.removeSubrange(...newline)
+            guard !line.isEmpty else { continue }
+            guard let response = try? JSONDecoder().decode(IPCResponse.self, from: line) else {
+                if let process, process.isRunning { process.terminate() }
+                finishSession(error: CoreError.invalidResponse)
+                return
             }
-        } else {
-            buffer.append(byte)
+            if let continuation = pending.removeValue(forKey: response.id) {
+                continuation.resume(returning: response)
+            }
         }
     }
 
-    private func finishAllWithExit() {
-        for (_, cont) in pending {
-            cont.resume(throwing: CoreError.coreExited)
-        }
+    private func readerFinished(session: UUID) {
+        guard sessionID == session else { return }
+        finishSession(error: CoreError.coreExited)
+    }
+
+    private func finishSession(error: Error) {
+        sessionID = nil
+        readerTask?.cancel()
+        readerTask = nil
+        process = nil
+        stdinPipe = nil
+        buffer = Data()
+        let waiting = pending
         pending.removeAll()
+        for (_, continuation) in waiting {
+            continuation.resume(throwing: error)
+        }
     }
 
     func call(method: String, params: [String: Any] = [:]) async throws -> JSONValue {
@@ -123,9 +140,8 @@ actor CoreClient {
     }
 
     func stop() {
-        readerTask?.cancel()
         if let process, process.isRunning { process.terminate() }
-        process = nil
+        finishSession(error: CoreError.coreExited)
     }
 
     static func resolveCorePath() -> String {
@@ -141,9 +157,8 @@ actor CoreClient {
                   parent.path != search.path else { break }
             search = parent
         }
-        // Fallback to the known workspace location on this dev machine.
-        let fallback = NSHomeDirectory() + "/Portfolio/nova-play/target/debug/nova-core"
-        return fm.isExecutableFile(atPath: fallback) ? fallback : NSHomeDirectory() + "/nova-play/target/debug/nova-core"
+        return URL(fileURLWithPath: fm.currentDirectoryPath)
+            .appendingPathComponent("target/debug/nova-core").path
     }
 }
 

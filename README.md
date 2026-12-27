@@ -40,7 +40,7 @@ NOVA PLAY is a local-first, evidence-driven platform to analyze Windows games, u
 See `docs/architecture/ARCHITECTURE.md` for the full architecture and `docs/architecture/DATA_MODEL.md` for entities and SQLite tables.
 
 - `crates/nova-benchmark` — frame-time CSV analysis
-- `crates/nova-core` — Rust core binary + IPC handlers + SQLite persistence
+- `crates/nova-core` — Rust core binary, IPC routing and SQLite persistence. Domain handlers live in `src/autolab.rs`, `src/adaptive.rs`, `src/launch_handlers.rs` and `src/benchmark_handlers.rs`.
 - `crates/nova-hardware`, `nova-game-dna`, `nova-game-intelligence`, `nova-runtime`, `nova-compatibility`, `nova-security`, `nova-ipc`
 - `crates/nova-performance`, `nova-autolab`, `nova-adaptive` — Phase 4/5 models, aggregation, experiments, autopilot
 - `crates/nova-failure-intelligence`, `nova-shader-intelligence`, `nova-ai` — Phase 6 rule catalogs, diagnosis, provider trait + deterministic explainer + optional loopback-only local LLM provider
@@ -75,6 +75,7 @@ The E2E scripts use an isolated temporary SQLite DB (`NOVA_E2E_DB` to override) 
 ```bash
 cd apps/macos/NovaPlayApp
 swift build
+swift test
 NOVA_CORE_PATH=../../../target/debug/nova-core swift run
 ```
 
