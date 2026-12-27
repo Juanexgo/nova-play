@@ -103,10 +103,19 @@ Modular, local-first, evidence-driven system with a **SwiftUI macOS app** (prese
 - Benchmark snapshot/result model and aggregation. Real-time metrics only when a measured source exists.
 
 ### Failure Intelligence (`crates/nova-failure-intelligence`)
-- MVP: rule-based classification from known error strings/log patterns.
+- Rule-based classifier over supplied symptom text, report blockers/warnings, and optional exit code / engine / API / backend / runtime context.
+- 20 ordered rules across 16 categories; one match per category (best confidence wins); every match records `rule_id`, `reason`, and bounded evidence excerpts with sources (`symptom[i]`, `exit_code`).
+- Unmatched input yields `Unknown` with `low` confidence and an explanatory note; anti-cheat matches state that NOVA does not bypass anti-cheat.
 
 ### Shader Intelligence (`crates/nova-shader-intelligence`)
-- MVP: data model and known-issue catalog hooks.
+- Static catalog of 8 known shader/pipeline issues across DX9/DX11/DX12/Vulkan/MoltenVK/D3DMetal/DXVK/WineD3D/vkd3d.
+- Diagnosis requires ≥1 matched symptom for a finding (`medium` if context also matches or ≥2 symptoms, else `low`); context-only entries are returned as `context_candidates`.
+- Candidate mitigations are unverified suggestions for controlled experiments (e.g., AutoLab); NOVA never applies them.
+
+### AI Explanations (`crates/nova-ai`)
+- `ExplanationProvider` trait (`info`, `explain`) + `ProviderRegistry`. Only `local-evidence` is registered: a deterministic template provider that composes claims strictly from supplied `EvidenceItem`s and cites their IDs. `provider_kind: "local"`, `uses_network: false`, `model: null`.
+- `validate_request` enforces 1–64 evidence items with unique IDs and bounded text; `validate_explanation` rejects empty claims, claims without references, unknown references, or network-using output in this phase.
+- `nova-core` gathers evidence only from stored/inline artifacts (compatibility report, failure classification, shader diagnosis, stored benchmark result, caller-supplied extra evidence), so explanations cannot invent facts or performance deltas.
 
 ### Compatibility / Knowledge (`crates/nova-compatibility`, `nova-knowledge`)
 - Compatibility Passport model and SQLite persistence.
@@ -130,6 +139,7 @@ Modular, local-first, evidence-driven system with a **SwiftUI macOS app** (prese
 8. UI renders report with evidence/confidence labels.
 9. User creates an AutoLab experiment, adds configurations, imports measured benchmark results (JSON), and compares two results (A/B deltas + winner stored in SQLite).
 10. User selects a saved report + stored baseline result in Performance Autopilot → proposals persisted as the latest pending batch → apply creates a reversible record → validate against an imported post-change result (real delta only if baseline stored) → revert restores the record state.
+11. In the Intelligence page, the user classifies failure text (or a saved report), diagnoses shader symptoms against the static catalog, and generates an evidence-bound explanation citing report/failure/shader/benchmark evidence — all persisted in SQLite and audited; the local provider adds no facts beyond supplied evidence.
 
 ## 4. IPC design (MVP)
 
@@ -157,12 +167,14 @@ Methods (Phase 4 — AutoLab): `autolab.create_experiment`, `autolab.add_configu
 
 Methods (Phase 5 — Performance Autopilot): `adaptive.analyze_and_propose`, `adaptive.apply_proposal`, `adaptive.validate_optimization`, `adaptive.revert_optimization`, `adaptive.get_records`, `adaptive.pending_proposals`.
 
-All state is persisted in SQLite; every `nova-core` invocation is stateless across processes. Mutating methods write `audit_log` entries and return typed error codes (`NOT_FOUND`, `INVALID_PARAMS`, `INVALID_STATE`, `NOT_APPLICABLE`, ...).
+Methods (Phase 6 — Intelligence Layer): `intelligence.providers`, `intelligence.failure_rules`, `intelligence.shader_catalog`, `intelligence.classify_failure`, `intelligence.list_failures`, `intelligence.diagnose_shader`, `intelligence.list_shader_diagnoses`, `intelligence.explain`, `intelligence.list_explanations`. Intelligence errors: `INVALID_PARAMS` (no evidence, bad request, policy-independent input errors), `UNKNOWN_PROVIDER`, `PROVIDER_UNAVAILABLE`, `POLICY_VIOLATION`, `NOT_FOUND`.
+
+All state is persisted in SQLite; every `nova-core` invocation is stateless across processes. Mutating methods write `audit_log` entries and return typed error codes (`NOT_FOUND`, `INVALID_PARAMS`, `INVALID_STATE`, `NOT_APPLICABLE`, `UNKNOWN_PROVIDER`, `POLICY_VIOLATION`, ...).
 
 ## 5. Storage
 
 SQLite DB at `~/Library/Application Support/NovaPlay/nova-play.db` (override with `NOVA_DB_PATH` for tests).
-Migrations versioned in code. Tables: `hardware_snapshots`, `games`, `game_dna`, `runtimes`, `reports`, `audit_log`, plus Phase 4/5 tables `experiments`, `experiment_configurations`, `benchmark_results`, `ab_comparisons`, `optimization_records`, `optimization_proposals` (see `DATA_MODEL.md`).
+Migrations versioned in code. Tables: `hardware_snapshots`, `games`, `game_dna`, `runtimes`, `reports`, `audit_log`, Phase 4/5 tables `experiments`, `experiment_configurations`, `benchmark_results`, `ab_comparisons`, `optimization_records`, `optimization_proposals`, and Phase 6 tables `failure_classifications`, `shader_diagnoses`, `explanations` (see `DATA_MODEL.md`).
 
 ## 6. Security model
 
@@ -178,7 +190,7 @@ Migrations versioned in code. Tables: `hardware_snapshots`, `games`, `game_dna`,
 - New runtimes/backends implement a `RuntimeProvider` trait.
 - New analysis heuristics are additive and confidence-labeled.
 - IPC methods versioned; unknown fields ignored.
-- AI provider is a trait behind policy engine (Phase 6).
+- AI provider is a trait behind an evidence/output policy (`nova-ai::ExplanationProvider` + `validate_explanation`); only the local deterministic provider is registered, and network-using output is rejected in this phase.
 
 ## 8. Known limitations
 
@@ -186,6 +198,9 @@ Migrations versioned in code. Tables: `hardware_snapshots`, `games`, `game_dna`,
 - No built-in FPS/frame-time capture or benchmark runner yet: AutoLab ingests measured results supplied as JSON.
 - Performance Autopilot only records proposals/records; it does not modify system or game files, so "revert" restores the record state rather than changing external configuration.
 - Optimization validation can only compute a real delta when the baseline benchmark result is stored in SQLite.
+- Failure classification is rule-based on supplied text and cannot inspect actual crash dumps or game logs automatically.
+- Shader diagnosis is catalog-based; matches depend on symptom wording and context and are not verified fixes.
+- Explanations come from a deterministic local template provider, not an LLM; no remote or local generative provider is implemented yet.
 - GPU metrics limited to what public APIs expose.
 - Game DNA heuristics may miss/misidentify engines; confidence is shown.
 - Runtime discovery is best-effort (paths/versions vary).

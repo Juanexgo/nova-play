@@ -2,15 +2,24 @@ use chrono::Utc;
 use nova_adaptive::{
     AdaptiveError, OptimizationProposal, OptimizationRecord, PerformanceAutopilot,
 };
+use nova_ai::{
+    EvidenceItem, ExplanationRequest, ProviderError, ProviderRegistry, LOCAL_PROVIDER_ID,
+};
 use nova_autolab::{
     Experiment, ExperimentConfiguration, ExperimentEngine, ExperimentStatus,
 };
 use nova_compatibility::generate as generate_report;
+use nova_failure_intelligence::{
+    classify as classify_failure, rule_catalog as failure_rule_catalog, FailureInput,
+};
 use nova_game_intelligence::scan_folder;
 use nova_hardware::collect as collect_hardware;
 use nova_ipc::{parse_request, Response, PROTOCOL_VERSION};
 use nova_performance::BenchmarkResult;
 use nova_runtime::{discover as discover_runtimes, probe_backends};
+use nova_shader_intelligence::{
+    catalog as shader_issue_catalog, diagnose as diagnose_shader_issues, ShaderDiagnosisInput,
+};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::fs;
@@ -109,7 +118,11 @@ fn init_db(db: &Connection) -> rusqlite::Result<()> {
          CREATE TABLE IF NOT EXISTS ab_comparisons (id TEXT PRIMARY KEY, experiment_id TEXT, config_a_id TEXT, config_b_id TEXT, result_a_id TEXT, result_b_id TEXT, fps_delta_percent REAL, frame_time_delta_percent REAL, memory_delta_percent REAL, winner TEXT, confidence TEXT, created_at TEXT, payload_json TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS optimization_records (id TEXT PRIMARY KEY, proposal_id TEXT, status TEXT, baseline_result_id TEXT, post_change_result_id TEXT, improvement_delta_percent REAL, applied_at TEXT, reverted_at TEXT, notes TEXT, payload_json TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS optimization_proposals (id TEXT PRIMARY KEY, created_at TEXT NOT NULL, payload_json TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS failure_classifications (id TEXT PRIMARY KEY, created_at TEXT NOT NULL, primary_category TEXT NOT NULL, confidence TEXT NOT NULL, game_id TEXT, report_id TEXT, payload_json TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS shader_diagnoses (id TEXT PRIMARY KEY, created_at TEXT NOT NULL, engine TEXT, graphics_api TEXT, backend TEXT, match_count INTEGER NOT NULL, payload_json TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS explanations (id TEXT PRIMARY KEY, created_at TEXT NOT NULL, provider_id TEXT NOT NULL, subject TEXT, payload_json TEXT NOT NULL);
          INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (2, datetime('now'));
+         INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (3, datetime('now'));
         ",
     )?;
     Ok(())
@@ -194,6 +207,22 @@ fn handle_request(state: &mut AppState, req: &nova_ipc::Request) -> Response {
         }
         "adaptive.get_records" => handle_adaptive_get_records(&state.db),
         "adaptive.pending_proposals" => handle_adaptive_pending_proposals(&state.db),
+        // Intelligence Layer (Phase 6)
+        "intelligence.providers" => handle_intelligence_providers(),
+        "intelligence.failure_rules" => handle_intelligence_failure_rules(),
+        "intelligence.shader_catalog" => handle_intelligence_shader_catalog(),
+        "intelligence.classify_failure" => {
+            handle_intelligence_classify_failure(&mut state.db, &req.params)
+        }
+        "intelligence.list_failures" => handle_intelligence_list_failures(&state.db),
+        "intelligence.diagnose_shader" => {
+            handle_intelligence_diagnose_shader(&mut state.db, &req.params)
+        }
+        "intelligence.list_shader_diagnoses" => {
+            handle_intelligence_list_shader_diagnoses(&state.db)
+        }
+        "intelligence.explain" => handle_intelligence_explain(&mut state.db, &req.params),
+        "intelligence.list_explanations" => handle_intelligence_list_explanations(&state.db),
         _ => Err((
             "UNKNOWN_METHOD".to_string(),
             format!("Unknown method: {}", req.method),
@@ -403,20 +432,22 @@ fn handle_reports_list(db: &Connection) -> HandlerResult {
     Ok(json!({ "reports": out }))
 }
 
-fn handle_reports_get(db: &Connection, params_val: &Value) -> HandlerResult {
-    let id = params_val
-        .get("id")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| invalid_params("Missing 'id'"))?;
+fn load_report_value(db: &Connection, id: &str) -> Result<Value, HandlerError> {
     let mut stmt = db
         .prepare("SELECT payload_json FROM reports WHERE id = ?1 LIMIT 1")
         .map_err(db_error)?;
     let payload: String = stmt
         .query_row(params![id], |r| r.get(0))
         .map_err(|_| ("NOT_FOUND".into(), "Report not found".into(), None))?;
-    let v: Value = serde_json::from_str(&payload)
-        .map_err(|e| db_error(format!("corrupt report json: {e}")))?;
-    Ok(v)
+    serde_json::from_str(&payload).map_err(|e| db_error(format!("corrupt report json: {e}")))
+}
+
+fn handle_reports_get(db: &Connection, params_val: &Value) -> HandlerResult {
+    let id = params_val
+        .get("id")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| invalid_params("Missing 'id'"))?;
+    load_report_value(db, id)
 }
 
 // ----- AutoLab helpers -----
@@ -1140,6 +1171,777 @@ fn handle_adaptive_pending_proposals(db: &Connection) -> HandlerResult {
     Ok(json!({ "proposals": out }))
 }
 
+// ----- Intelligence Layer helpers (Phase 6) -----
+
+fn provider_error(e: ProviderError) -> HandlerError {
+    match e {
+        ProviderError::NoEvidence => ("INVALID_PARAMS".into(), e.to_string(), None),
+        ProviderError::InvalidRequest(_) => ("INVALID_PARAMS".into(), e.to_string(), None),
+        ProviderError::UnknownProvider(_) => ("UNKNOWN_PROVIDER".into(), e.to_string(), None),
+        ProviderError::ProviderUnavailable(_) => {
+            ("PROVIDER_UNAVAILABLE".into(), e.to_string(), None)
+        }
+        ProviderError::PolicyViolation(_) => ("POLICY_VIOLATION".into(), e.to_string(), None),
+    }
+}
+
+fn payload_list(db: &Connection, sql: &str) -> Result<Vec<Value>, HandlerError> {
+    let mut stmt = db.prepare(sql).map_err(db_error)?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(db_error)?;
+    let mut out = Vec::new();
+    for row in rows.flatten() {
+        if let Ok(v) = serde_json::from_str::<Value>(&row) {
+            out.push(v);
+        }
+    }
+    Ok(out)
+}
+
+fn opt_clean_str(v: &Value, key: &str) -> Option<String> {
+    v.get(key)
+        .and_then(|x| x.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn parse_exit_code(params_val: &Value) -> Result<Option<i64>, HandlerError> {
+    match params_val.get("exit_code") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => n
+            .as_i64()
+            .map(Some)
+            .ok_or_else(|| invalid_params("'exit_code' must be an integer")),
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            if t.is_empty() {
+                Ok(None)
+            } else {
+                t.parse::<i64>()
+                    .map(Some)
+                    .map_err(|_| invalid_params("'exit_code' must be an integer"))
+            }
+        }
+        _ => Err(invalid_params("'exit_code' must be an integer")),
+    }
+}
+
+/// Recoge síntomas de `symptoms` (array de strings o string con líneas) y, si
+/// se pasa un reporte, de sus `blockers` y `warnings`.
+fn symptoms_from_params(params_val: &Value, report: Option<&Value>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    match params_val.get("symptoms") {
+        Some(Value::String(s)) => {
+            out.extend(
+                s.lines()
+                    .map(|l| l.trim().to_string())
+                    .filter(|l| !l.is_empty()),
+            );
+        }
+        Some(Value::Array(arr)) => {
+            for v in arr {
+                if let Some(s) = v.as_str() {
+                    let t = s.trim();
+                    if !t.is_empty() {
+                        out.push(t.to_string());
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    if let Some(report) = report {
+        for key in ["blockers", "warnings"] {
+            if let Some(arr) = report.get(key).and_then(|v| v.as_array()) {
+                for v in arr {
+                    if let Some(s) = v.as_str() {
+                        let t = s.trim();
+                        if !t.is_empty() {
+                            out.push(t.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out.truncate(200);
+    out
+}
+
+/// Carga el payload JSON de una tabla interna por id. `table` sólo se invoca
+/// con literales del código (nunca con entrada de usuario).
+fn load_stored_payload(
+    db: &Connection,
+    table: &str,
+    id: &str,
+    not_found: &str,
+) -> Result<Value, HandlerError> {
+    let sql = format!("SELECT payload_json FROM {table} WHERE id = ?1 LIMIT 1");
+    let mut stmt = db.prepare(&sql).map_err(db_error)?;
+    let payload: String = stmt
+        .query_row(params![id], |r| r.get(0))
+        .map_err(|_| ("NOT_FOUND".into(), not_found.to_string(), None))?;
+    serde_json::from_str(&payload).map_err(|e| db_error(format!("corrupt {table} json: {e}")))
+}
+
+fn push_evidence(
+    out: &mut Vec<EvidenceItem>,
+    id: &str,
+    source: &str,
+    kind: &str,
+    text: String,
+    confidence: Option<&str>,
+) {
+    if text.trim().is_empty() {
+        return;
+    }
+    out.push(EvidenceItem {
+        id: id.to_string(),
+        source: source.to_string(),
+        kind: kind.to_string(),
+        text,
+        confidence: confidence
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+    });
+}
+
+fn append_report_evidence(report: &Value, out: &mut Vec<EvidenceItem>) {
+    let conf = report
+        .get("confidence")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty());
+    let game = report
+        .get("game_name")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("Unknown game");
+    let status = report
+        .get("status")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("Unknown");
+    let verdict = report
+        .get("verdict")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let mut text = format!("{game}: status '{status}'");
+    if !verdict.is_empty() {
+        text.push_str(&format!(" — {verdict}"));
+    }
+    push_evidence(
+        out,
+        "report-verdict",
+        "compatibility_report",
+        "fact",
+        text,
+        conf,
+    );
+
+    if let Some(rec) = report
+        .get("recommended_runtime")
+        .and_then(|v| v.as_object())
+    {
+        if let Some(value) = rec.get("value").and_then(|v| v.as_str()) {
+            let reason = rec.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+            let rec_conf = rec
+                .get("confidence")
+                .and_then(|v| v.as_str())
+                .or(conf);
+            push_evidence(
+                out,
+                "report-runtime",
+                "compatibility_report",
+                "fact",
+                format!("Recommended runtime: {value}. {reason}"),
+                rec_conf,
+            );
+        }
+    }
+    if let Some(rec) = report
+        .get("recommended_graphics_backend")
+        .and_then(|v| v.as_object())
+    {
+        if let Some(value) = rec.get("value").and_then(|v| v.as_str()) {
+            let reason = rec.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+            let rec_conf = rec
+                .get("confidence")
+                .and_then(|v| v.as_str())
+                .or(conf);
+            push_evidence(
+                out,
+                "report-backend",
+                "compatibility_report",
+                "fact",
+                format!("Recommended graphics backend: {value}. {reason}"),
+                rec_conf,
+            );
+        }
+    }
+    if let Some(profile) = report
+        .get("recommended_profile")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+    {
+        push_evidence(
+            out,
+            "report-profile",
+            "compatibility_report",
+            "fact",
+            format!("Recommended profile: {}", profile.trim()),
+            conf,
+        );
+    }
+
+    for (key, kind, prefix, limit) in [
+        ("blockers", "blocker", "report-blocker", 10usize),
+        ("warnings", "warning", "report-warning", 10usize),
+    ] {
+        if let Some(arr) = report.get(key).and_then(|v| v.as_array()) {
+            let mut n = 0usize;
+            for v in arr {
+                if let Some(s) = v.as_str() {
+                    let t = s.trim();
+                    if t.is_empty() {
+                        continue;
+                    }
+                    n += 1;
+                    if n > limit {
+                        break;
+                    }
+                    push_evidence(
+                        out,
+                        &format!("{prefix}-{n}"),
+                        "compatibility_report",
+                        kind,
+                        t.to_string(),
+                        conf,
+                    );
+                }
+            }
+        }
+    }
+    if let Some(arr) = report.get("evidence").and_then(|v| v.as_array()) {
+        let mut n = 0usize;
+        for v in arr {
+            if let Some(s) = v.as_str() {
+                let t = s.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                n += 1;
+                if n > 8 {
+                    break;
+                }
+                push_evidence(
+                    out,
+                    &format!("report-fact-{n}"),
+                    "compatibility_report",
+                    "fact",
+                    t.to_string(),
+                    conf,
+                );
+            }
+        }
+    }
+}
+
+fn append_failure_evidence(analysis: &Value, out: &mut Vec<EvidenceItem>) {
+    let cat = analysis
+        .get("primary_category")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Unknown");
+    let conf = analysis
+        .get("confidence")
+        .and_then(|v| v.as_str())
+        .unwrap_or("low");
+    push_evidence(
+        out,
+        "failure-primary",
+        "failure_classification",
+        "classification",
+        format!("Failure classification: primary category '{cat}' (confidence: {conf})."),
+        Some(conf),
+    );
+    if let Some(matches) = analysis.get("classifications").and_then(|v| v.as_array()) {
+        let mut n = 0usize;
+        for m in matches {
+            let mcat = m.get("category").and_then(|v| v.as_str()).unwrap_or(cat);
+            if mcat == cat {
+                continue;
+            }
+            let rule = m.get("rule_id").and_then(|v| v.as_str()).unwrap_or("rule");
+            let reason = m.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+            let mconf = m
+                .get("confidence")
+                .and_then(|v| v.as_str())
+                .unwrap_or("low");
+            n += 1;
+            if n > 6 {
+                break;
+            }
+            push_evidence(
+                out,
+                &format!("failure-match-{n}"),
+                "failure_classification",
+                "classification",
+                format!("Rule '{rule}' matched category '{mcat}': {reason}"),
+                Some(mconf),
+            );
+        }
+    }
+}
+
+fn append_shader_evidence(diagnosis: &Value, out: &mut Vec<EvidenceItem>) {
+    let matches = diagnosis
+        .get("matches")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if matches.is_empty() {
+        push_evidence(
+            out,
+            "shader-none",
+            "shader_catalog",
+            "shader",
+            "Shader catalog diagnosis: no catalog issue matched the supplied symptoms.".to_string(),
+            Some("low"),
+        );
+    } else {
+        for (i, m) in matches.iter().take(5).enumerate() {
+            let title = m
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Shader catalog issue");
+            let conf = m
+                .get("confidence")
+                .and_then(|v| v.as_str())
+                .unwrap_or("low");
+            let symptom_count = m
+                .get("matched_symptoms")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
+            let ctx: Vec<String> = m
+                .get("context_matched")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let ctx_text = if ctx.is_empty() {
+                "none".to_string()
+            } else {
+                ctx.join(", ")
+            };
+            push_evidence(
+                out,
+                &format!("shader-match-{}", i + 1),
+                "shader_catalog",
+                "shader",
+                format!(
+                    "{title} (confidence: {conf}; matched symptoms: {symptom_count}; context: {ctx_text})."
+                ),
+                Some(conf),
+            );
+        }
+    }
+    if let Some(cands) = diagnosis
+        .get("context_candidates")
+        .and_then(|v| v.as_array())
+        .filter(|a| !a.is_empty())
+    {
+        let ids: Vec<&str> = cands.iter().filter_map(|v| v.as_str()).collect();
+        push_evidence(
+            out,
+            "shader-context-candidates",
+            "shader_catalog",
+            "fact",
+            format!(
+                "Catalog entries relevant to the selected context without symptom evidence: {}.",
+                ids.join(", ")
+            ),
+            Some("low"),
+        );
+    }
+}
+
+fn append_benchmark_evidence(result: &BenchmarkResult, out: &mut Vec<EvidenceItem>) {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(be) = result
+        .graphics_backend
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(format!("backend {be}"));
+    }
+    if let Some(v) = result.fps_average {
+        parts.push(format!("average FPS {:.2}", v));
+    }
+    if let Some(v) = result.fps_1pct_lows {
+        parts.push(format!("1% lows {:.2} FPS", v));
+    }
+    if let Some(v) = result.frame_time_avg_ms {
+        parts.push(format!("average frame time {:.2} ms", v));
+    }
+    if let Some(v) = result.frame_time_p99_ms {
+        parts.push(format!("P99 frame time {:.2} ms", v));
+    }
+    if let Some(v) = result.max_memory_bytes {
+        if v > 0 {
+            parts.push(format!(
+                "max memory {:.2} GiB",
+                v as f64 / (1024.0 * 1024.0 * 1024.0)
+            ));
+        }
+    }
+    if let Some(v) = result.avg_cpu_percent {
+        parts.push(format!("avg CPU {:.1}%", v));
+    }
+    if result.stutters_detected > 0 {
+        parts.push(format!("stutters detected {}", result.stutters_detected));
+    }
+    let source = if result.source.trim().is_empty() {
+        "unspecified"
+    } else {
+        result.source.trim()
+    };
+    let conf = if result.confidence.trim().is_empty() {
+        "low"
+    } else {
+        result.confidence.trim()
+    };
+    let text = if parts.is_empty() {
+        format!(
+            "Benchmark result {} is stored (source: {source}; confidence: {conf}) but contains no measured metrics.",
+            result.id
+        )
+    } else {
+        format!(
+            "Benchmark result {} (source: {source}; confidence: {conf}; completed: {}): {}.",
+            result.id,
+            result.completed,
+            parts.join(", ")
+        )
+    };
+    push_evidence(
+        out,
+        &format!("benchmark-{}", result.id),
+        "benchmark_result",
+        "measurement",
+        text,
+        Some(conf),
+    );
+}
+
+// ----- Intelligence Layer handlers (Phase 6) -----
+
+fn handle_intelligence_providers() -> HandlerResult {
+    let registry = ProviderRegistry::with_defaults();
+    let providers: Vec<Value> = registry
+        .list()
+        .into_iter()
+        .map(|p| serde_json::to_value(p).unwrap_or(json!({})))
+        .collect();
+    Ok(json!({ "providers": providers }))
+}
+
+fn handle_intelligence_failure_rules() -> HandlerResult {
+    Ok(json!({
+        "rules": serde_json::to_value(failure_rule_catalog()).unwrap_or(json!([]))
+    }))
+}
+
+fn handle_intelligence_shader_catalog() -> HandlerResult {
+    Ok(json!({
+        "issues": serde_json::to_value(shader_issue_catalog()).unwrap_or(json!([]))
+    }))
+}
+
+fn handle_intelligence_classify_failure(db: &mut Connection, params_val: &Value) -> HandlerResult {
+    let report_value: Option<Value> = if let Some(r) = params_val.get("report").filter(|v| v.is_object())
+    {
+        Some(r.clone())
+    } else if let Some(id) = opt_clean_str(params_val, "report_id") {
+        Some(load_report_value(db, &id)?)
+    } else {
+        None
+    };
+
+    let symptoms = symptoms_from_params(params_val, report_value.as_ref());
+    let exit_code = parse_exit_code(params_val)?;
+    if symptoms.is_empty() && exit_code.is_none() && report_value.is_none() {
+        return Err(invalid_params(
+            "Provide 'symptoms', 'exit_code', 'report' or 'report_id'",
+        ));
+    }
+
+    let input = FailureInput {
+        symptoms,
+        exit_code,
+        engine: opt_clean_str(params_val, "engine"),
+        graphics_api: opt_clean_str(params_val, "graphics_api"),
+        backend: opt_clean_str(params_val, "backend"),
+        runtime: opt_clean_str(params_val, "runtime"),
+    };
+    let analysis = classify_failure(&input);
+
+    let game_id = opt_clean_str(params_val, "game_id")
+        .or_else(|| report_value.as_ref().and_then(|r| opt_clean_str(r, "game_id")));
+    let report_id = opt_clean_str(params_val, "report_id")
+        .or_else(|| report_value.as_ref().and_then(|r| opt_clean_str(r, "id")));
+
+    let payload = serde_json::to_string(&analysis).map_err(|e| db_error(e.to_string()))?;
+    db.execute(
+        "INSERT OR REPLACE INTO failure_classifications (id, created_at, primary_category, confidence, game_id, report_id, payload_json) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+        params![
+            analysis.id.clone(),
+            analysis.analyzed_at.clone(),
+            analysis.primary_category.as_str(),
+            analysis.confidence.clone(),
+            game_id.clone(),
+            report_id.clone(),
+            payload
+        ],
+    )
+    .map_err(db_error)?;
+
+    audit(
+        db,
+        "intelligence.classify_failure",
+        Some(&analysis.id),
+        json!({
+            "primary_category": analysis.primary_category.as_str(),
+            "confidence": analysis.confidence,
+            "matches": analysis.classifications.len(),
+            "report_id": report_id,
+            "game_id": game_id,
+        }),
+    );
+
+    serde_json::to_value(&analysis).map_err(|e| ("SERIALIZE_ERROR".into(), e.to_string(), None))
+}
+
+fn handle_intelligence_list_failures(db: &Connection) -> HandlerResult {
+    let rows = payload_list(
+        db,
+        "SELECT payload_json FROM failure_classifications ORDER BY created_at DESC LIMIT 50",
+    )?;
+    Ok(json!({ "classifications": rows }))
+}
+
+fn handle_intelligence_diagnose_shader(db: &mut Connection, params_val: &Value) -> HandlerResult {
+    let input = ShaderDiagnosisInput {
+        engine: opt_clean_str(params_val, "engine"),
+        graphics_api: opt_clean_str(params_val, "graphics_api"),
+        backend: opt_clean_str(params_val, "backend"),
+        runtime: opt_clean_str(params_val, "runtime"),
+        symptoms: symptoms_from_params(params_val, None),
+    };
+    if input.symptoms.is_empty()
+        && input.engine.is_none()
+        && input.graphics_api.is_none()
+        && input.backend.is_none()
+        && input.runtime.is_none()
+    {
+        return Err(invalid_params(
+            "Provide shader 'symptoms' and/or 'engine', 'graphics_api', 'backend' or 'runtime'",
+        ));
+    }
+    let diagnosis = diagnose_shader_issues(&input);
+
+    let payload = serde_json::to_string(&diagnosis).map_err(|e| db_error(e.to_string()))?;
+    db.execute(
+        "INSERT OR REPLACE INTO shader_diagnoses (id, created_at, engine, graphics_api, backend, match_count, payload_json) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+        params![
+            diagnosis.id.clone(),
+            diagnosis.diagnosed_at.clone(),
+            diagnosis.engine.clone(),
+            diagnosis.graphics_api.clone(),
+            diagnosis.backend.clone(),
+            diagnosis.matches.len() as i64,
+            payload
+        ],
+    )
+    .map_err(db_error)?;
+
+    audit(
+        db,
+        "intelligence.diagnose_shader",
+        Some(&diagnosis.id),
+        json!({
+            "matches": diagnosis.matches.len(),
+            "context_candidates": diagnosis.context_candidates.len(),
+            "engine": diagnosis.engine,
+            "graphics_api": diagnosis.graphics_api,
+            "backend": diagnosis.backend,
+        }),
+    );
+
+    serde_json::to_value(&diagnosis).map_err(|e| ("SERIALIZE_ERROR".into(), e.to_string(), None))
+}
+
+fn handle_intelligence_list_shader_diagnoses(db: &Connection) -> HandlerResult {
+    let rows = payload_list(
+        db,
+        "SELECT payload_json FROM shader_diagnoses ORDER BY created_at DESC LIMIT 50",
+    )?;
+    Ok(json!({ "diagnoses": rows }))
+}
+
+fn handle_intelligence_explain(db: &mut Connection, params_val: &Value) -> HandlerResult {
+    let provider_id =
+        opt_clean_str(params_val, "provider_id").unwrap_or_else(|| LOCAL_PROVIDER_ID.to_string());
+    let mut evidence: Vec<EvidenceItem> = Vec::new();
+    let mut subject: Option<String> = opt_clean_str(params_val, "subject");
+
+    // 1. Compatibility report (inline or saved).
+    let report_value: Option<Value> =
+        if let Some(r) = params_val.get("report").filter(|v| v.is_object()) {
+            Some(r.clone())
+        } else if let Some(id) = opt_clean_str(params_val, "report_id") {
+            Some(load_report_value(db, &id)?)
+        } else {
+            None
+        };
+    if let Some(ref report) = report_value {
+        if subject.is_none() {
+            if let Some(name) = report
+                .get("game_name")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                subject = Some(format!("{} — compatibility explanation", name.trim()));
+            }
+        }
+        append_report_evidence(report, &mut evidence);
+    }
+
+    // 2. Failure classification (saved or inline analysis).
+    let failure_value: Option<Value> = if let Some(id) = opt_clean_str(params_val, "failure_id") {
+        Some(load_stored_payload(
+            db,
+            "failure_classifications",
+            &id,
+            "Failure classification not found",
+        )?)
+    } else if let Some(a) = params_val.get("failure_analysis").filter(|v| v.is_object()) {
+        Some(a.clone())
+    } else {
+        None
+    };
+    if let Some(ref analysis) = failure_value {
+        append_failure_evidence(analysis, &mut evidence);
+    }
+
+    // 3. Shader diagnosis (saved only).
+    let shader_value: Option<Value> =
+        if let Some(id) = opt_clean_str(params_val, "shader_diagnosis_id") {
+            Some(load_stored_payload(
+                db,
+                "shader_diagnoses",
+                &id,
+                "Shader diagnosis not found",
+            )?)
+        } else {
+            None
+        };
+    if let Some(ref diagnosis) = shader_value {
+        append_shader_evidence(diagnosis, &mut evidence);
+    }
+
+    // 4. Stored benchmark result (measured data only).
+    if let Some(id) = opt_clean_str(params_val, "benchmark_result_id") {
+        let result = load_benchmark_result(db, &id)?.ok_or_else(|| {
+            (
+                "NOT_FOUND".into(),
+                "Benchmark result not found".into(),
+                None,
+            )
+        })?;
+        append_benchmark_evidence(&result, &mut evidence);
+    }
+
+    // 5. Caller-supplied evidence items.
+    if let Some(arr) = params_val.get("extra_evidence").and_then(|v| v.as_array()) {
+        for (i, v) in arr.iter().enumerate() {
+            let item: EvidenceItem = serde_json::from_value(v.clone())
+                .map_err(|e| invalid_params(format!("invalid extra_evidence[{i}]: {e}")))?;
+            evidence.push(item);
+        }
+    }
+
+    if evidence.is_empty() {
+        return Err(invalid_params(
+            "No evidence available: provide 'report'/'report_id', 'failure_id'/'failure_analysis', 'shader_diagnosis_id', 'benchmark_result_id' or 'extra_evidence'",
+        ));
+    }
+
+    let constraints: Vec<String> = params_val
+        .get("constraints")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let request = ExplanationRequest {
+        subject: subject.unwrap_or_else(|| "NOVA PLAY evidence summary".to_string()),
+        evidence,
+        constraints,
+    };
+
+    let registry = ProviderRegistry::with_defaults();
+    let explanation = registry
+        .explain(&provider_id, &request)
+        .map_err(provider_error)?;
+
+    let payload = serde_json::to_string(&explanation).map_err(|e| db_error(e.to_string()))?;
+    db.execute(
+        "INSERT OR REPLACE INTO explanations (id, created_at, provider_id, subject, payload_json) VALUES (?1,?2,?3,?4,?5)",
+        params![
+            explanation.id.clone(),
+            explanation.generated_at.clone(),
+            explanation.provider_id.clone(),
+            explanation.subject.clone(),
+            payload
+        ],
+    )
+    .map_err(db_error)?;
+
+    audit(
+        db,
+        "intelligence.explain",
+        Some(&explanation.id),
+        json!({
+            "provider_id": explanation.provider_id,
+            "provider_kind": explanation.provider_kind,
+            "uses_network": explanation.uses_network,
+            "evidence_count": request.evidence.len(),
+            "claim_count": explanation.claims.len(),
+            "report_id": report_value.as_ref().and_then(|r| r.get("id")).and_then(|v| v.as_str()),
+            "failure_id": failure_value.as_ref().and_then(|r| r.get("id")).and_then(|v| v.as_str()),
+            "shader_diagnosis_id": shader_value.as_ref().and_then(|r| r.get("id")).and_then(|v| v.as_str()),
+        }),
+    );
+
+    serde_json::to_value(&explanation).map_err(|e| ("SERIALIZE_ERROR".into(), e.to_string(), None))
+}
+
+fn handle_intelligence_list_explanations(db: &Connection) -> HandlerResult {
+    let rows = payload_list(
+        db,
+        "SELECT payload_json FROM explanations ORDER BY created_at DESC LIMIT 50",
+    )?;
+    Ok(json!({ "explanations": rows }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1551,5 +2353,371 @@ mod tests {
         ));
         assert_eq!(validated["baseline_available"], false);
         assert!(validated["improvement_delta_percent"].is_null());
+    }
+
+    // ----- Phase 6: Intelligence Layer -----
+
+    fn sample_intelligence_report() -> Value {
+        json!({
+            "id": "rep-1",
+            "game_name": "Game.exe",
+            "game_path": "/g/Game.exe",
+            "status": "Not Working (predicted)",
+            "verdict": "Diagnostic indicates likely blockers. Do not assume playability. Execution was not tested.",
+            "confidence": "low",
+            "recommended_runtime": null,
+            "recommended_graphics_backend": { "value": "DXVK", "reason": "DX11 detected", "confidence": "low" },
+            "recommended_profile": "Balanced",
+            "blockers": ["Possible anti-cheat signal detected. Anti-cheat often prevents compatibility layers from working. Not bypassed by NOVA."],
+            "warnings": ["No compatible runtime detected (Wine/CrossOver/GPTK/Whisky). NOVA cannot launch this game yet."],
+            "evidence": ["Binary: PE32+ x86_64", "Engine: Unity (confidence: high)"],
+            "execution_tested": false,
+            "created_at": "2026-12-26T00:00:00Z"
+        })
+    }
+
+    fn insert_report(state: &mut AppState, report: &Value) {
+        state
+            .db
+            .execute(
+                "INSERT OR REPLACE INTO reports (id, game_id, game_dna_id, hardware_snapshot_id, status, confidence, created_at, payload_json) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                rusqlite::params![
+                    report["id"].as_str().unwrap(),
+                    "game1",
+                    "dna1",
+                    "hw1",
+                    report["status"].as_str().unwrap_or("Unknown"),
+                    report["confidence"].as_str().unwrap_or("low"),
+                    report["created_at"].as_str().unwrap_or("now"),
+                    report.to_string()
+                ],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn intelligence_classifies_failure_from_saved_report_and_persists() {
+        let mut state = new_state();
+        let report = sample_intelligence_report();
+        insert_report(&mut state, &report);
+
+        let analysis = ok(call(
+            &mut state,
+            "intelligence.classify_failure",
+            json!({ "report_id": "rep-1" }),
+        ));
+        assert_eq!(analysis["primary_category"], "MissingRuntime");
+        assert_eq!(analysis["confidence"], "high");
+        let cats: Vec<&str> = analysis["classifications"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["category"].as_str())
+            .collect();
+        assert!(cats.contains(&"AntiCheatBlocked"));
+        assert!(cats.contains(&"MissingRuntime"));
+        let anti = analysis["classifications"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["category"] == "AntiCheatBlocked")
+            .unwrap();
+        assert_eq!(anti["rule_id"], "anticheat-generic");
+        assert_eq!(anti["confidence"], "medium");
+        assert!(anti["evidence"][0]["excerpt"]
+            .as_str()
+            .unwrap()
+            .contains("anti-cheat"));
+
+        // Explicit symptoms and exit code combine with the stored report.
+        let combined = ok(call(
+            &mut state,
+            "intelligence.classify_failure",
+            json!({
+                "report_id": "rep-1",
+                "symptoms": ["Failed to compile shader: ps_5_0"],
+                "exit_code": 139
+            }),
+        ));
+        let cats: Vec<&str> = combined["classifications"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["category"].as_str())
+            .collect();
+        assert!(cats.contains(&"ShaderCompilation"));
+        assert!(cats.contains(&"CrashAtLaunch"));
+
+        let listed = ok(call(&mut state, "intelligence.list_failures", json!({})));
+        assert_eq!(listed["classifications"].as_array().unwrap().len(), 2);
+        let count: u32 = state
+            .db
+            .query_row("SELECT COUNT(*) FROM failure_classifications", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 2);
+        let audits: u32 = state
+            .db
+            .query_row(
+                "SELECT COUNT(*) FROM audit_log WHERE action = 'intelligence.classify_failure'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(audits, 2);
+
+        // Guards: no input, unknown report, invalid exit code.
+        assert_eq!(
+            err_code(call(&mut state, "intelligence.classify_failure", json!({}))),
+            "INVALID_PARAMS"
+        );
+        assert_eq!(
+            err_code(call(
+                &mut state,
+                "intelligence.classify_failure",
+                json!({ "report_id": "nope" })
+            )),
+            "NOT_FOUND"
+        );
+        assert_eq!(
+            err_code(call(
+                &mut state,
+                "intelligence.classify_failure",
+                json!({ "symptoms": ["x"], "exit_code": "abc" })
+            )),
+            "INVALID_PARAMS"
+        );
+    }
+
+    #[test]
+    fn intelligence_diagnoses_shader_issues_and_persists() {
+        let mut state = new_state();
+        let catalog = ok(call(&mut state, "intelligence.shader_catalog", json!({})));
+        assert!(catalog["issues"].as_array().unwrap().len() >= 6);
+
+        let diagnosis = ok(call(
+            &mut state,
+            "intelligence.diagnose_shader",
+            json!({
+                "engine": "Unity",
+                "graphics_api": "DirectX 11",
+                "backend": "dxvk",
+                "symptoms": ["Failed to compile shader: ps_5_0"]
+            }),
+        ));
+        let matches = diagnosis["matches"].as_array().unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0]["issue_id"], "shader-compile-dx11");
+        assert_eq!(matches[0]["confidence"], "medium");
+        assert!(matches[0]["matched_symptoms"][0]["excerpt"]
+            .as_str()
+            .unwrap()
+            .contains("ps_5_0"));
+        assert!(!matches[0]["candidate_mitigations"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+
+        let no_match = ok(call(
+            &mut state,
+            "intelligence.diagnose_shader",
+            json!({ "symptoms": ["network timeout"] }),
+        ));
+        assert!(no_match["matches"].as_array().unwrap().is_empty());
+
+        let listed = ok(call(&mut state, "intelligence.list_shader_diagnoses", json!({})));
+        assert_eq!(listed["diagnoses"].as_array().unwrap().len(), 2);
+        let audits: u32 = state
+            .db
+            .query_row(
+                "SELECT COUNT(*) FROM audit_log WHERE action = 'intelligence.diagnose_shader'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(audits, 2);
+        assert_eq!(
+            err_code(call(&mut state, "intelligence.diagnose_shader", json!({}))),
+            "INVALID_PARAMS"
+        );
+    }
+
+    #[test]
+    fn intelligence_explanation_cites_evidence_and_is_persisted() {
+        let mut state = new_state();
+        let providers = ok(call(&mut state, "intelligence.providers", json!({})));
+        let providers = providers["providers"].as_array().unwrap();
+        assert_eq!(providers.len(), 1);
+        assert_eq!(providers[0]["id"], "local-evidence");
+        assert_eq!(providers[0]["kind"], "local");
+        assert_eq!(providers[0]["requires_network"], false);
+
+        let rules = ok(call(&mut state, "intelligence.failure_rules", json!({})));
+        assert!(rules["rules"].as_array().unwrap().len() >= 10);
+
+        let report = sample_intelligence_report();
+        let analysis = ok(call(
+            &mut state,
+            "intelligence.classify_failure",
+            json!({ "report": report }),
+        ));
+        let failure_id = analysis["id"].as_str().unwrap().to_string();
+
+        let diagnosis = ok(call(
+            &mut state,
+            "intelligence.diagnose_shader",
+            json!({
+                "engine": "Unity",
+                "graphics_api": "dx11",
+                "backend": "dxvk",
+                "symptoms": ["Failed to compile shader"]
+            }),
+        ));
+        let shader_id = diagnosis["id"].as_str().unwrap().to_string();
+
+        // Store a measured baseline result in AutoLab so the explanation can cite it.
+        let exp = ok(call(
+            &mut state,
+            "autolab.create_experiment",
+            json!({ "name": "Intel base", "game_id": "game1", "hardware_snapshot_id": "hw1" }),
+        ));
+        let exp_id = exp["id"].as_str().unwrap().to_string();
+        ok(call(
+            &mut state,
+            "autolab.add_configuration",
+            json!({ "experiment_id": exp_id, "name": "Wine + DXVK" }),
+        ));
+        ok(call(
+            &mut state,
+            "autolab.start_experiment",
+            json!({ "experiment_id": exp_id }),
+        ));
+        let benchmark = ok(call(
+            &mut state,
+            "autolab.add_result",
+            json!({
+                "experiment_id": exp_id,
+                "graphics_backend": "dxvk",
+                "fps_average": 46.5,
+                "frame_time_avg_ms": 21.5,
+                "completed": true,
+                "source": "unit-test",
+                "confidence": "low"
+            }),
+        ));
+        let benchmark_id = benchmark["result_id"].as_str().unwrap().to_string();
+
+        let explanation = ok(call(
+            &mut state,
+            "intelligence.explain",
+            json!({
+                "report": report,
+                "failure_id": failure_id,
+                "shader_diagnosis_id": shader_id,
+                "benchmark_result_id": benchmark_id,
+                "constraints": ["static analysis only; no execution test"]
+            }),
+        ));
+
+        assert_eq!(explanation["provider_id"], "local-evidence");
+        assert_eq!(explanation["provider_kind"], "local");
+        assert_eq!(explanation["uses_network"], false);
+        assert!(explanation["subject"].as_str().unwrap().contains("Game.exe"));
+        assert!(explanation["summary"]
+            .as_str()
+            .unwrap()
+            .contains("not an execution test"));
+
+        let supporting = explanation["supporting_evidence"].as_array().unwrap();
+        let allowed: std::collections::HashSet<&str> = supporting
+            .iter()
+            .filter_map(|e| e["id"].as_str())
+            .collect();
+        let sources: Vec<&str> = supporting
+            .iter()
+            .filter_map(|e| e["source"].as_str())
+            .collect();
+        for needed in [
+            "compatibility_report",
+            "failure_classification",
+            "shader_catalog",
+            "benchmark_result",
+        ] {
+            assert!(sources.contains(&needed), "missing evidence source {needed}");
+        }
+
+        let claims = explanation["claims"].as_array().unwrap();
+        assert!(!claims.is_empty());
+        for claim in claims {
+            let refs = claim["evidence_refs"].as_array().unwrap();
+            assert!(!refs.is_empty(), "claim without evidence refs: {claim}");
+            for r in refs {
+                assert!(allowed.contains(r.as_str().unwrap()), "unknown ref {r}");
+            }
+        }
+        assert!(claims[0]["text"].as_str().unwrap().starts_with("Blocker:"));
+        assert!(claims.iter().any(|c| {
+            let t = c["text"].as_str().unwrap_or("");
+            t.starts_with("Measured:") && t.contains("46.50") && t.contains("21.50")
+        }));
+        // The local explainer must not invent performance predictions.
+        for claim in claims {
+            let t = claim["text"].as_str().unwrap().to_lowercase();
+            assert!(
+                !t.contains("faster") && !t.contains("improvement") && !t.contains("delta"),
+                "unexpected speculative claim: {t}"
+            );
+        }
+
+        let listed = ok(call(&mut state, "intelligence.list_explanations", json!({})));
+        assert_eq!(listed["explanations"].as_array().unwrap().len(), 1);
+        let count: u32 = state
+            .db
+            .query_row("SELECT COUNT(*) FROM explanations", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+        let audits: u32 = state
+            .db
+            .query_row(
+                "SELECT COUNT(*) FROM audit_log WHERE action = 'intelligence.explain'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(audits, 1);
+
+        // Policy / input guards: no evidence, unknown provider, unknown ids,
+        // invalid extra evidence.
+        assert_eq!(
+            err_code(call(&mut state, "intelligence.explain", json!({}))),
+            "INVALID_PARAMS"
+        );
+        assert_eq!(
+            err_code(call(
+                &mut state,
+                "intelligence.explain",
+                json!({ "report": report, "provider_id": "remote-gpt" })
+            )),
+            "UNKNOWN_PROVIDER"
+        );
+        assert_eq!(
+            err_code(call(
+                &mut state,
+                "intelligence.explain",
+                json!({ "report": report, "benchmark_result_id": "missing" })
+            )),
+            "NOT_FOUND"
+        );
+        assert_eq!(
+            err_code(call(
+                &mut state,
+                "intelligence.explain",
+                json!({
+                    "extra_evidence": [
+                        { "id": "x", "source": "test", "kind": "fact", "text": "   " }
+                    ]
+                })
+            )),
+            "INVALID_PARAMS"
+        );
     }
 }

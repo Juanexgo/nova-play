@@ -8,6 +8,7 @@ enum NavPage: String, CaseIterable, Identifiable {
     case reports = "Reports"
     case lab = "AutoLab"
     case autopilot = "Autopilot"
+    case intelligence = "Intelligence"
     case settings = "Settings"
     var id: String { rawValue }
     var icon: String {
@@ -18,6 +19,7 @@ enum NavPage: String, CaseIterable, Identifiable {
         case .reports: return "doc.text.magnifyingglass"
         case .lab: return "flask"
         case .autopilot: return "gauge.with.dots.needle.67percent"
+        case .intelligence: return "sparkles"
         case .settings: return "gearshape"
         }
     }
@@ -47,6 +49,22 @@ final class AppModel: ObservableObject {
     @Published var optimizationRecords: [JSONValue] = []
     @Published var selectedReportForAnalysis: String? = nil
     @Published var selectedBaselineResultID: String? = nil
+    // Intelligence (Phase 6)
+    @Published var failureRules: [JSONValue] = []
+    @Published var shaderCatalog: [JSONValue] = []
+    @Published var providers: [JSONValue] = []
+    @Published var failureClassifications: [JSONValue] = []
+    @Published var shaderDiagnoses: [JSONValue] = []
+    @Published var explanations: [JSONValue] = []
+    @Published var lastFailureAnalysis: JSONValue? = nil
+    @Published var lastShaderDiagnosis: JSONValue? = nil
+    @Published var lastExplanation: JSONValue? = nil
+    @Published var selectedReportForFailure: String? = nil
+    @Published var selectedReportForExplanation: String? = nil
+    @Published var selectedFailureForExplanation: String? = nil
+    @Published var selectedShaderForExplanation: String? = nil
+    @Published var selectedBenchmarkForExplanation: String? = nil
+    @Published var selectedProviderID: String = "local-evidence"
 
     var selectedGame: GameItem? { games.first { $0.id == selectedGameID } }
     var selectedExperiment: JSONValue? {
@@ -65,6 +83,7 @@ final class AppModel: ObservableObject {
             await refreshReports()
             await refreshExperiments()
             await refreshAutopilot()
+            await refreshIntelligence()
         } catch {
             self.error = error.localizedDescription
             status = "Core unavailable"
@@ -163,6 +182,7 @@ final class AppModel: ObservableObject {
                 }
             }
             ensureAutopilotDefaults()
+            ensureIntelligenceDefaults()
         } catch { /* non-fatal */ }
     }
 
@@ -210,6 +230,7 @@ struct ContentView: View {
         case .reports: ReportsView(model: model)
         case .lab: AutoLabView(model: model)
         case .autopilot: AutopilotView(model: model)
+        case .intelligence: IntelligenceView(model: model)
         case .settings: SettingsView(model: model)
         }
     }
@@ -256,7 +277,8 @@ struct HomeView: View {
                         Text("Runtimes detected: \(model.runtimes?["runtimes"]?.arrayValue?.count ?? 0)")
                         Text("Reports: \(model.reports.count)")
                         Text("Experiments: \(model.experiments.count)  •  Optimization records: \(model.optimizationRecords.count)")
-                        Text("Benchmarks: only imported/measured data — never synthetic. Execution tests: none")
+                        Text("Failure classifications: \(model.failureClassifications.count)  •  Shader diagnoses: \(model.shaderDiagnoses.count)  •  Explanations: \(model.explanations.count)")
+                        Text("Benchmarks: only imported/measured data — never synthetic. Explanations: local deterministic provider. Execution tests: none")
                             .foregroundStyle(.secondary)
                     }.frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -615,7 +637,7 @@ struct SettingsView: View {
     var body: some View {
         Form {
             Section("NOVA PLAY") {
-                LabeledContent("Version", value: "0.2.0 (AutoLab + Autopilot)")
+                LabeledContent("Version", value: "0.3.0 (Intelligence Layer)")
                 LabeledContent("Mode", value: "Local-first / Evidence-driven")
                 LabeledContent("Core", value: model.status)
             }
@@ -628,7 +650,7 @@ struct SettingsView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section("Limitations") {
-                Text("NOVA does not launch games or measure FPS itself yet. AutoLab only stores benchmark results imported from real measurements, and Performance Autopilot records reversible proposals without modifying system settings.")
+                Text("NOVA does not launch games or measure FPS itself yet. AutoLab only stores benchmark results imported from real measurements, and Performance Autopilot records reversible proposals without modifying system settings. Intelligence explanations come from a local deterministic provider that only cites supplied evidence — no LLM or network is used.")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }

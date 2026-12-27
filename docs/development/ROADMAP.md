@@ -49,10 +49,11 @@
 - [ ] Automatic system/game modifications (explicitly out of scope for now; records only)
 
 ## Phase 6 — Intelligence Layer
-- [ ] Rule-based failure classification
-- [ ] Shader issue catalog
-- [ ] AI provider trait + local provider option
-- [ ] AI explanations with evidence references
+- [x] Rule-based failure classification (`nova-failure-intelligence`: 20 ordered rules, evidence excerpts, one best match per category, `Unknown` when nothing matches; DB-backed `intelligence.classify_failure` / `list_failures`; UI tab)
+- [x] Shader issue catalog (`nova-shader-intelligence`: 8 static catalog entries; diagnosis requires ≥1 matched symptom; context-only entries are `context_candidates`; candidate mitigations explicitly unverified and never auto-applied; DB-backed `intelligence.diagnose_shader` / `list_shader_diagnoses`)
+- [x] AI provider trait + local provider option (`nova-ai`: `ExplanationProvider` trait, `ProviderRegistry`, request/output validation; only `local-evidence` registered — deterministic templates, no LLM, no network)
+- [x] AI explanations with evidence references (every claim cites ≥1 existing evidence ID; `intelligence.explain` gathers evidence from report/failure/shader/benchmark/extra items, applies output policy, persists + audits; UI Explain tab)
+- [ ] Remote or LLM-backed providers (not implemented; output policy requires evidence references and `validate_explanation` rejects `uses_network` output in this phase)
 
 ## Phase 7 — Compatibility Network
 - [ ] Compatibility Passport export/import
@@ -70,5 +71,6 @@
 | M4 Runtime aware | Detect runtimes and include in recommendation | Done |
 | M5 AutoLab core | Persisted experiments, measured results, A/B comparisons (verified E2E) | Done |
 | M6 Autopilot core | Rule-based proposals, apply/validate/revert records with real baseline delta or honest null | Done |
-| M7 Tested launch | Launch one known-simple title with monitoring | Future |
-| M8 AutoLab real | Real in-app benchmark runner + frame-time capture for one title | Future |
+| M7 Intelligence layer | Rule-based failure classification, shader catalog diagnosis, and local evidence-bound explanations with cited evidence IDs (no LLM/network) | Done |
+| M8 Tested launch | Launch one known-simple title with monitoring | Future |
+| M9 AutoLab real | Real in-app benchmark runner + frame-time capture for one title | Future |

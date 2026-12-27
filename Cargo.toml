@@ -12,6 +12,9 @@ members = [
   "crates/nova-performance",
   "crates/nova-autolab",
   "crates/nova-adaptive",
+  "crates/nova-failure-intelligence",
+  "crates/nova-shader-intelligence",
+  "crates/nova-ai",
 ]
 
 [workspace.package]

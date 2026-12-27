@@ -235,6 +235,104 @@ The latest `analyze_and_propose` call replaces the pending proposal batch. Apply
 ```
 `validate_optimization` requires a completed post-change result. It computes `(post_fps - baseline_fps) / baseline_fps * 100` only when the baseline result is stored in `benchmark_results`; otherwise `improvement_delta_percent` stays `null` (no fabricated delta). `revert_optimization` is allowed from `Applied` or `Validated` only.
 
+## Phase 6 entities (Intelligence Layer)
+
+### FailureAnalysis (rule-based classification; static text only)
+```json
+{
+  "id": "uuid",
+  "analyzed_at": "ISO-8601",
+  "classifications": [
+    {
+      "rule_id": "anticheat-named",
+      "category": "AntiCheatBlocked",
+      "confidence": "high",
+      "reason": "...",
+      "evidence": [{"source": "symptom[0]", "excerpt": "Easy Anti-Cheat initialization error"}]
+    }
+  ],
+  "primary_category": "AntiCheatBlocked",
+  "confidence": "high",
+  "notes": ["Static text-only classification from supplied symptoms/report text. ..."]
+}
+```
+Categories: `MissingRuntime`, `AntiCheatBlocked`, `UnsupportedArchitecture`, `MissingDependency`, `GraphicsBackendUnsupported`, `ShaderCompilation`, `CrashAtLaunch`, `CrashInGame`, `MemoryExhaustion`, `DiskSpace`, `PermissionDenied`, `NetworkRequired`, `LauncherFailure`, `ConfigurationError`, `PerformanceStutter`, `Unknown`. At most one match per category (highest confidence, rule order breaks ties), ordered by confidence then rule order. Confidence is `high` (explicit error phrase + named component/engine/signal), `medium` (explicit phrase), or `low` (`Unknown` when nothing matched). Evidence excerpts are capped at 200 chars; long symptom lists are bounded (200 items, 4000 chars each).
+
+### ShaderDiagnosis (catalog matching; static text + context)
+```json
+{
+  "id": "uuid",
+  "diagnosed_at": "ISO-8601",
+  "engine": "Unity",
+  "graphics_api": "DirectX 11",
+  "backend": "dxvk",
+  "matches": [
+    {
+      "issue_id": "shader-compile-dx11",
+      "title": "...",
+      "summary": "...",
+      "confidence": "low | medium",
+      "matched_symptoms": [{"source": "symptom[0]", "excerpt": "Failed to compile shader: ps_5_0"}],
+      "context_matched": ["graphics_api=dx11", "backend=dxvk"],
+      "likely_causes": ["..."],
+      "diagnostic_steps": ["..."],
+      "candidate_mitigations": ["..."],
+      "evidence_basis": ["..."]
+    }
+  ],
+  "context_candidates": ["shader-compile-dx11"],
+  "notes": ["..."]
+}
+```
+A match requires at least one matched symptom; confidence is `medium` when context (engine/API/backend) also matches or ≥2 symptoms matched, otherwise `low`. Entries that fit the supplied context but lack symptom evidence are listed only in `context_candidates` (not findings). Explicit context that contradicts a catalog entry discards that entry. Candidate mitigations are unverified suggestions for controlled experiments and are never applied automatically.
+
+### ShaderIssue (static catalog entry)
+```json
+{
+  "id": "shader-compile-dx11",
+  "title": "D3D11 shader compilation failure under translation",
+  "summary": "...",
+  "engines": ["any"],
+  "graphics_apis": ["dx11"],
+  "backends": ["dxvk", "d3dmetal", "wined3d", "any"],
+  "symptom_patterns": ["failed to compile shader", "..."],
+  "likely_causes": ["..."],
+  "diagnostic_steps": ["..."],
+  "candidate_mitigations": ["..."],
+  "evidence_basis": ["Catalog rule keyed by ..."]
+}
+```
+Eight catalog entries: `shader-compile-dx11`, `shader-compile-dx12`, `shader-cache-stutter`, `shader-moltenvk-spirv`, `shader-dx9-legacy`, `shader-cache-write-failure`, `shader-metal-validation-d3dmetal`, `shader-memory-spike`. API strings normalise (`DirectX 11`/`D3D11`/`DX11` → `dx11`, `Vulkan`, `OpenGL`, ...).
+
+### EvidenceItem / Explanation (provider output bound to evidence)
+```json
+{
+  "id": "report-blocker-1",
+  "source": "compatibility_report | failure_classification | shader_catalog | benchmark_result | game_dna | ...",
+  "kind": "blocker | warning | fact | measurement | classification | shader",
+  "text": "Possible anti-cheat signal detected. ...",
+  "confidence": "high | medium | low | very_low | null"
+}
+```
+```json
+{
+  "id": "uuid",
+  "subject": "Game.exe — compatibility explanation",
+  "provider_id": "local-evidence",
+  "provider_name": "Local evidence-bound explainer",
+  "provider_kind": "local",
+  "uses_network": false,
+  "summary": "The supplied evidence records ...",
+  "claims": [{"text": "Blocker: ...", "evidence_refs": ["report-blocker-1"], "confidence": "low"}],
+  "cited_evidence_ids": ["report-blocker-1", "..."],
+  "supporting_evidence": [{"id": "report-blocker-1", "..."}],
+  "constraints": ["..."],
+  "limitations": ["Local deterministic provider: ..."],
+  "generated_at": "ISO-8601"
+}
+```
+Request validation: 1–64 evidence items, unique non-empty IDs, non-empty source and text, text ≤ 2000 chars. Output validation: ≥1 claim, every claim cites ≥1 existing evidence ID, all cited IDs exist, `uses_network` must be false in this phase. The local provider composes claims strictly from evidence (ordered blocker → warning → measurement → classification → shader → fact) and is deterministic in wording for identical evidence.
+
 ## SQLite schema (current)
 
 MVP tables:
@@ -254,4 +352,9 @@ Phase 4/5 tables (migration version 2):
 - `optimization_records(id TEXT PK, proposal_id TEXT, status TEXT, baseline_result_id TEXT, post_change_result_id TEXT, improvement_delta_percent REAL, applied_at TEXT, reverted_at TEXT, notes TEXT, payload_json TEXT)`
 - `optimization_proposals(id TEXT PK, created_at TEXT, payload_json TEXT)` — latest analysis batch only; cleared on each `analyze_and_propose`.
 
-Every mutating operation in both flows writes to `audit_log` with actor `nova-core`.
+Phase 6 tables (migration version 3):
+- `failure_classifications(id TEXT PK, created_at TEXT, primary_category TEXT, confidence TEXT, game_id TEXT, report_id TEXT, payload_json TEXT)` — `intelligence.classify_failure` history.
+- `shader_diagnoses(id TEXT PK, created_at TEXT, engine TEXT, graphics_api TEXT, backend TEXT, match_count INTEGER, payload_json TEXT)` — `intelligence.diagnose_shader` history.
+- `explanations(id TEXT PK, created_at TEXT, provider_id TEXT, subject TEXT, payload_json TEXT)` — `intelligence.explain` history.
+
+Migration `INSERT OR IGNORE` statements make re-running schema init idempotent. Every mutating operation in all flows writes to `audit_log` with actor `nova-core`.

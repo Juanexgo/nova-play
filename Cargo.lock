@@ -422,6 +422,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nova-ai"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "uuid",
+]
+
+[[package]]
 name = "nova-autolab"
 version = "0.1.0"
 dependencies = [
@@ -452,8 +461,10 @@ dependencies = [
  "env_logger",
  "log",
  "nova-adaptive",
+ "nova-ai",
  "nova-autolab",
  "nova-compatibility",
+ "nova-failure-intelligence",
  "nova-game-dna",
  "nova-game-intelligence",
  "nova-hardware",
@@ -461,10 +472,20 @@ dependencies = [
  "nova-performance",
  "nova-runtime",
  "nova-security",
+ "nova-shader-intelligence",
  "rusqlite",
  "serde",
  "serde_json",
  "thiserror",
+ "uuid",
+]
+
+[[package]]
+name = "nova-failure-intelligence"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
  "uuid",
 ]
 
@@ -533,6 +554,15 @@ name = "nova-security"
 version = "0.1.0"
 dependencies = [
  "thiserror",
+]
+
+[[package]]
+name = "nova-shader-intelligence"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "uuid",
 ]
 
 [[package]]

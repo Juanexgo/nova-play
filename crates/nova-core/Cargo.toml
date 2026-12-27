@@ -23,3 +23,6 @@ nova-security = { path = "../nova-security" }
 nova-performance = { path = "../nova-performance" }
 nova-autolab = { path = "../nova-autolab" }
 nova-adaptive = { path = "../nova-adaptive" }
+nova-failure-intelligence = { path = "../nova-failure-intelligence" }
+nova-shader-intelligence = { path = "../nova-shader-intelligence" }
+nova-ai = { path = "../nova-ai" }
