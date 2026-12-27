@@ -88,17 +88,19 @@ actor CoreClient {
     }
 
     func call(method: String, params: [String: Any] = [:]) async throws -> JSONValue {
+        let paramsData = try JSONSerialization.data(withJSONObject: params)
+        let paramsObj = try JSONDecoder().decode([String: JSONValue].self, from: paramsData)
+        return try await call(method: method, json: paramsObj)
+    }
+
+    func call(method: String, json params: [String: JSONValue]) async throws -> JSONValue {
         if process?.isRunning != true {
             try start()
         }
         guard let stdinPipe else { throw CoreError.notStarted }
 
         let id = UUID().uuidString
-        // Encode params as JSONValue-like via JSONSerialization
-        let paramsData = try JSONSerialization.data(withJSONObject: params)
-        let paramsObj = try JSONDecoder().decode([String: JSONValue].self, from: paramsData)
-
-        let req = IPCRequestEnvelope(id: id, version: "1.0", method: method, params: paramsObj)
+        let req = IPCRequestEnvelope(id: id, version: "1.0", method: method, params: params)
         let data = try JSONEncoder().encode(req)
         var line = data
         line.append(10)

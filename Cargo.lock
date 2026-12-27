@@ -497,7 +497,7 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "nova-adaptive"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "chrono",
  "nova-compatibility",
@@ -513,7 +513,7 @@ dependencies = [
 
 [[package]]
 name = "nova-ai"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "chrono",
  "serde",
@@ -523,7 +523,7 @@ dependencies = [
 
 [[package]]
 name = "nova-autolab"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "chrono",
  "nova-performance",
@@ -533,8 +533,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nova-benchmark"
+version = "0.5.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "nova-compatibility"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "chrono",
  "nova-game-dna",
@@ -546,7 +553,7 @@ dependencies = [
 
 [[package]]
 name = "nova-core"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "chrono",
  "env_logger",
@@ -554,6 +561,7 @@ dependencies = [
  "nova-adaptive",
  "nova-ai",
  "nova-autolab",
+ "nova-benchmark",
  "nova-compatibility",
  "nova-failure-intelligence",
  "nova-game-dna",
@@ -574,7 +582,7 @@ dependencies = [
 
 [[package]]
 name = "nova-failure-intelligence"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "chrono",
  "serde",
@@ -583,7 +591,7 @@ dependencies = [
 
 [[package]]
 name = "nova-game-dna"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "chrono",
  "hex",
@@ -594,7 +602,7 @@ dependencies = [
 
 [[package]]
 name = "nova-game-intelligence"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "chrono",
  "nova-game-dna",
@@ -606,7 +614,7 @@ dependencies = [
 
 [[package]]
 name = "nova-hardware"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "chrono",
  "serde",
@@ -616,7 +624,7 @@ dependencies = [
 
 [[package]]
 name = "nova-ipc"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -624,7 +632,7 @@ dependencies = [
 
 [[package]]
 name = "nova-network"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "chrono",
  "ed25519-dalek",
@@ -638,7 +646,7 @@ dependencies = [
 
 [[package]]
 name = "nova-performance"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "chrono",
  "serde",
@@ -648,23 +656,24 @@ dependencies = [
 
 [[package]]
 name = "nova-runtime"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "chrono",
+ "libc",
  "serde",
  "uuid",
 ]
 
 [[package]]
 name = "nova-security"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "nova-shader-intelligence"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "chrono",
  "serde",

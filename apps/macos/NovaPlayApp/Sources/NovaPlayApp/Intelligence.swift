@@ -38,15 +38,61 @@ extension AppModel {
             let failures = try await core.call(method: "intelligence.list_failures")
             let shaders = try await core.call(method: "intelligence.list_shader_diagnoses")
             let exps = try await core.call(method: "intelligence.list_explanations")
+            let llm = try? await core.call(method: "intelligence.llm_status")
             failureRules = rules["rules"]?.arrayValue ?? []
             shaderCatalog = catalog["issues"]?.arrayValue ?? []
             providers = prov["providers"]?.arrayValue ?? []
             failureClassifications = failures["classifications"]?.arrayValue ?? []
             shaderDiagnoses = shaders["diagnoses"]?.arrayValue ?? []
             explanations = exps["explanations"]?.arrayValue ?? []
+            if let llm {
+                llmStatus = llm
+                llmModels = llm["models"]?.arrayValue ?? []
+                let effective = llm["effective_model"]?.stringValue ?? ""
+                let stored = llm["stored_model"]?.stringValue ?? ""
+                let recommended = llm["recommended_model"]?.stringValue ?? ""
+                if selectedLlmModel.isEmpty || selectedLlmModel == effective || selectedLlmModel == stored {
+                    selectedLlmModel = stored.isEmpty ? (effective.isEmpty ? recommended : effective) : stored
+                }
+            }
             ensureIntelligenceDefaults()
         } catch {
             self.error = error.localizedDescription
+        }
+    }
+
+    func refreshLlmStatus() async {
+        do {
+            let llm = try await core.call(method: "intelligence.llm_status")
+            llmStatus = llm
+            llmModels = llm["models"]?.arrayValue ?? []
+            let stored = llm["stored_model"]?.stringValue ?? ""
+            let effective = llm["effective_model"]?.stringValue ?? ""
+            let recommended = llm["recommended_model"]?.stringValue ?? ""
+            selectedLlmModel = stored.isEmpty ? (effective.isEmpty ? recommended : effective) : stored
+            let prov = try await core.call(method: "intelligence.providers")
+            providers = prov["providers"]?.arrayValue ?? []
+            ensureIntelligenceDefaults()
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    func setLlmModel(_ name: String?) async {
+        error = nil
+        do {
+            var params: [String: Any] = [:]
+            if let name, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                params["model"] = name
+            } else {
+                params["model"] = NSNull()
+            }
+            _ = try await core.call(method: "intelligence.set_llm_model", params: params)
+            status = name == nil ? "Local LLM model cleared" : "Local LLM model selected: \(name ?? "")"
+            await refreshLlmStatus()
+        } catch {
+            self.error = error.localizedDescription
+            status = "Failed to update local LLM model"
         }
     }
 
@@ -167,7 +213,7 @@ struct IntelligenceView: View {
             }
             .padding(.horizontal).padding(.top).padding(.bottom, 6)
 
-            Text("Rule-based failure classification + shader issue catalog + local evidence-bound explanations. The default provider is deterministic and offline (no LLM, no network). An optional free local LLM works only against Ollama / LM Studio / llama.cpp you run on this Mac at a loopback address (configured with NOVA_LLM_MODEL); there is no cloud provider.")
+            Text("Rule-based failure classification + shader issue catalog + local evidence-bound explanations. The default provider is deterministic and offline (no LLM, no network). Optional local LLM: NOVA can use an Ollama model you already have on this Mac (loopback only, no cloud, no model downloads). Select a model below; NOVA_LLM_MODEL env var overrides the saved selection.")
                 .font(.caption).foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal).padding(.bottom, 8)
@@ -264,6 +310,62 @@ struct ExplainTab: View {
                             ForEach(Array(lims.enumerated()), id: \.offset) { _, l in
                                 Text("• \(l.stringValue ?? "")").font(.caption2).foregroundStyle(.secondary)
                             }
+                        }
+                    }
+
+                    Divider()
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Local LLM (Ollama, optional)").font(.caption).bold()
+                        let reachable = model.llmStatus?["server_reachable"]?.boolValue == true
+                        let envModel = model.llmStatus?["env_model"]?.stringValue
+                        let effective = model.llmStatus?["effective_model"]?.stringValue
+                        let source = model.llmStatus?["source"]?.stringValue ?? "none"
+                        HStack(spacing: 8) {
+                            Circle().fill(reachable ? Color.green : Color.orange).frame(width: 8, height: 8)
+                            Text(reachable ? "Local server reachable at \(model.llmStatus?["base_url"]?.stringValue ?? "127.0.0.1:11434")" : "Local server not reachable (start Ollama: `ollama serve`)")
+                                .font(.caption2).foregroundStyle(.secondary)
+                        }
+                        if let envModel, !envModel.isEmpty {
+                            Text("Environment override active: NOVA_LLM_MODEL=\(envModel). The saved app selection is not used while this is set.")
+                                .font(.caption2).foregroundStyle(.orange)
+                        } else {
+                            Picker("Installed model", selection: $model.selectedLlmModel) {
+                                Text("None (use deterministic provider)").tag("")
+                                ForEach(Array(model.llmModels.enumerated()), id: \.offset) { _, m in
+                                    let name = m["name"]?.stringValue ?? ""
+                                    let detail = [m["parameter_size"]?.stringValue, m["quantization"]?.stringValue].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " ")
+                                    Text(detail.isEmpty ? name : "\(name) (\(detail))").tag(name)
+                                }
+                            }
+                            HStack {
+                                Button("Use selected model") {
+                                    Task { await model.setLlmModel(model.selectedLlmModel.isEmpty ? nil : model.selectedLlmModel) }
+                                }
+                                .disabled(model.selectedLlmModel == (model.llmStatus?["stored_model"]?.stringValue ?? ""))
+                                Button("Disable local LLM") {
+                                    Task { await model.setLlmModel(nil) }
+                                }
+                                .disabled((model.llmStatus?["stored_model"]?.stringValue ?? "").isEmpty)
+                                Button("Refresh models") { Task { await model.refreshLlmStatus() } }
+                            }
+                        }
+                        if let recommended = model.llmStatus?["recommended_model"]?.stringValue, !recommended.isEmpty,
+                           (model.llmStatus?["stored_model"]?.stringValue ?? "").isEmpty,
+                           model.llmStatus?["env_model"]?.stringValue == nil {
+                            Text("Recommended (detected): \(recommended). Prefer an *instruct* model; small non-instruct models may hallucinate.")
+                                .font(.caption2).foregroundStyle(.secondary)
+                        }
+                        if let effective, !effective.isEmpty {
+                            Text("Effective model: \(effective) (\(source)). LLM output is still evidence-bound and may be wrong; NOVA rejects uncited/unsupported claims.")
+                                .font(.caption2).foregroundStyle(.secondary)
+                        } else {
+                            Text("No local LLM selected. The deterministic local-evidence provider still works.")
+                                .font(.caption2).foregroundStyle(.secondary)
+                        }
+                        if let err = model.llmStatus?["probe_error"]?.stringValue, !err.isEmpty, !reachable {
+                            Text("Probe: \(err)")
+                                .font(.caption2).foregroundStyle(.secondary)
+                                .lineLimit(3)
                         }
                     }
                     HStack {

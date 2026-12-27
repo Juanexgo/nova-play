@@ -6,8 +6,9 @@ use uuid::Uuid;
 
 mod llm;
 pub use llm::{
-    LocalLlmApi, LocalLlmConfig, LocalLlmProvider, DEFAULT_OLLAMA_BASE_URL,
-    DEFAULT_OPENAI_BASE_URL, LOCAL_LLM_PROVIDER_ID, MAX_LLM_RESPONSE_BYTES,
+    list_local_models, LocalLlmApi, LocalLlmConfig, LocalLlmProvider, LocalModelInfo,
+    DEFAULT_OLLAMA_BASE_URL, DEFAULT_OPENAI_BASE_URL, LOCAL_LLM_PROVIDER_ID,
+    MAX_LLM_RESPONSE_BYTES,
 };
 
 /// Provedor local por defecto: un explicador determinista por plantillas que
@@ -436,9 +437,16 @@ impl ProviderRegistry {
     /// Registro por defecto: explicador determinista + LLM local opcional
     /// (`local-llm`, desactivado/dispoñible segundo `NOVA_LLM_*`).
     pub fn with_defaults() -> Self {
+        Self::with_defaults_and_model(None)
+    }
+
+    /// Igual ca `with_defaults`, pero se `NOVA_LLM_MODEL` non está definido
+    /// usa `local_model` (p. ex. o modelo de Ollama escollido na UI e gardado
+    /// en SQLite). O contorno sempre ten prioridade.
+    pub fn with_defaults_and_model(local_model: Option<&str>) -> Self {
         let mut registry = ProviderRegistry::new();
         registry.register(Box::new(LocalEvidenceProvider::new()));
-        registry.register(Box::new(LocalLlmProvider::from_env()));
+        registry.register(Box::new(LocalLlmProvider::from_env_and_model(local_model)));
         registry
     }
 

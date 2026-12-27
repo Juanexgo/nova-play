@@ -221,3 +221,9 @@ Migrations versioned in code (current version 4). Tables: `hardware_snapshots`, 
 - Game DNA heuristics may miss/misidentify engines; confidence is shown.
 - Runtime discovery is best-effort (paths/versions vary).
 - Not notarized/distributed; developer build only.
+
+## Phase 8 components
+- `nova-runtime/launch`: controlled launch + monitor (process group, stdout/stderr tails, ps-based CPU/RSS sampling, SQLite result persistence by core).
+- `nova-benchmark`: deterministic frame-time log parser/stats (PresentMon/NOVA CSV). No capture.
+- `nova-ai/llm`: local loopback LLM config (env or stored model), model listing, evidence-bound JSON validation.
+- `nova-core`: schema v5 (`settings`, `launches`), IPC handlers for LLM status/model selection, launch lifecycle, and frame-log analysis.

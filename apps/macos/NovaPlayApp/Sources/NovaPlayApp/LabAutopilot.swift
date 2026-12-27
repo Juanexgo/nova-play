@@ -21,6 +21,18 @@ func pickJSONFile(message: String) -> URL? {
     return panel.runModal() == .OK ? panel.url : nil
 }
 
+@MainActor
+func pickFrameLogFile(message: String) -> URL? {
+    let panel = NSOpenPanel()
+    panel.canChooseFiles = true
+    panel.canChooseDirectories = false
+    panel.allowsMultipleSelection = false
+    panel.allowedContentTypes = [.commaSeparatedText, .plainText, .log, .data]
+    panel.message = message
+    panel.prompt = "Import"
+    return panel.runModal() == .OK ? panel.url : nil
+}
+
 // MARK: - AppModel: AutoLab + Performance Autopilot actions
 
 extension AppModel {
@@ -126,6 +138,48 @@ extension AppModel {
         } catch {
             self.error = error.localizedDescription
             status = "Import benchmark result failed"
+            return false
+        }
+    }
+
+    /// Imports a real frame-time log (PresentMon CSV or NOVA frame_time_ms CSV),
+    /// computes stats via nova-benchmark, and attaches the measured result.
+    @discardableResult
+    func importFrameTimeLog(experimentID: String, from url: URL) async -> Bool {
+        error = nil
+        do {
+            let data = try Data(contentsOf: url)
+            guard let content = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .ascii) else {
+                error = "Frame log must be a UTF-8 text/CSV file"
+                status = "Import failed"
+                return false
+            }
+            let analysis = try await core.call(method: "benchmark.analyze_frame_log", params: [
+                "content": content,
+                "source_name": url.lastPathComponent,
+                "format": "auto"
+            ])
+            guard let suggested = analysis["suggested_result"]?.objectValue else {
+                error = "Frame log analysis did not return a suggested result"
+                status = "Import failed"
+                return false
+            }
+            // Pass the measured suggestion as a benchmark result (no synthetic data).
+            var params = suggested
+            params["experiment_id"] = .string(experimentID)
+            if params["source"] == nil { params["source"] = .string("frame_log") }
+            let res = try await core.call(method: "autolab.add_result", json: params)
+            let fps = res["fps_average"]?.doubleValue ?? analysis["analysis"]?["fps_average"]?.doubleValue
+            if let fps {
+                status = String(format: "Frame-time log imported (%@, avg %.1f FPS)", analysis["analysis"]?["format"]?.stringValue ?? "csv", fps)
+            } else {
+                status = "Frame-time log imported"
+            }
+            await refreshExperiments()
+            return true
+        } catch {
+            self.error = error.localizedDescription
+            status = "Frame-time log import failed"
             return false
         }
     }
@@ -566,13 +620,20 @@ struct ExperimentDetailView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 6))
                 }
                 if status == "Running" {
-                    HStack {
-                        Button("Import Benchmark Result JSON...") {
-                            if let url = pickJSONFile(message: "Select a JSON file with measured benchmark data (snapshots / FPS / frame times).") {
-                                Task { _ = await model.importBenchmarkResult(experimentID: expID, from: url) }
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Button("Import Benchmark Result JSON...") {
+                                if let url = pickJSONFile(message: "Select a JSON file with measured benchmark data (snapshots / FPS / frame times).") {
+                                    Task { _ = await model.importBenchmarkResult(experimentID: expID, from: url) }
+                                }
+                            }
+                            Button("Import Frame-Time Log (CSV)...") {
+                                if let url = pickFrameLogFile(message: "Select a real frame-time log (PresentMon CSV with TimeInSeconds/msBetweenPresents, or CSV with frame_time_ms). NOVA computes stats locally; it does not capture frames.") {
+                                    Task { _ = await model.importFrameTimeLog(experimentID: expID, from: url) }
+                                }
                             }
                         }
-                        Text("JSON object with measured snapshots or metrics; experiment_id is filled automatically.")
+                        Text("Real measured data only: JSON benchmark snapshots/metrics, or a PresentMon/NOVA frame-time CSV. NOVA computes FPS/1%/0.1% lows/stutter from the log; no synthetic data, no in-app capture.")
                             .font(.caption2).foregroundStyle(.secondary)
                     }
                 }

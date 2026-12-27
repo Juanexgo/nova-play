@@ -53,3 +53,8 @@
 - Handling private signing keys inside the app, IPC, or database.
 - Automatic trust-on-first-use for community signing keys or automatic sync/upload of passports/profiles.
 - Modifying global macOS settings to "optimize" games.
+
+## Phase 8 safety notes
+- Launch uses `std::process::Command` args (no shell). It validates the runtime executable is an existing executable file and the game is a scanned `.exe` path. It sets `WINEPREFIX` to a NOVA-managed per-game directory and signals the process group on stop/timeout/shutdown.
+- Local LLM probing/generation is loopback-only (`127.0.0.1`/`localhost`/`::1`, plain HTTP). NOVA does not download models, does not start Ollama, and does not contact cloud endpoints.
+- Frame-time analysis accepts local log text/CSV only; it computes stats and does not capture frames or execute games.

@@ -67,6 +67,9 @@ final class AppModel: ObservableObject {
     @Published var selectedShaderForExplanation: String? = nil
     @Published var selectedBenchmarkForExplanation: String? = nil
     @Published var selectedProviderID: String = "local-evidence"
+    @Published var llmStatus: JSONValue? = nil
+    @Published var llmModels: [JSONValue] = []
+    @Published var selectedLlmModel: String = ""
     // Compatibility Network (Phase 7)
     @Published var passports: [JSONValue] = []
     @Published var communityProfiles: [JSONValue] = []
@@ -74,6 +77,10 @@ final class AppModel: ObservableObject {
     @Published var lastExportedPassport: JSONValue? = nil
     @Published var lastImportedPassport: JSONValue? = nil
     @Published var lastImportedProfile: JSONValue? = nil
+    // Launch / monitoring (M9)
+    @Published var launches: [JSONValue] = []
+    @Published var selectedRuntimeExecutable: String = ""
+    @Published var launchBusy = false
 
     var selectedGame: GameItem? { games.first { $0.id == selectedGameID } }
     var selectedExperiment: JSONValue? {
@@ -115,6 +122,10 @@ final class AppModel: ObservableObject {
             status = "Discovering runtimes..."
             let r = try await core.call(method: "runtimes.discover")
             runtimes = r
+            let detected = r["runtimes"]?.arrayValue?.compactMap { $0["path"]?.stringValue } ?? []
+            if selectedRuntimeExecutable.isEmpty || !detected.contains(selectedRuntimeExecutable) {
+                selectedRuntimeExecutable = detected.first ?? selectedRuntimeExecutable
+            }
             status = "Runtimes scanned"
         } catch { self.error = error.localizedDescription; status = "Runtime discovery failed" }
     }
@@ -424,6 +435,80 @@ struct GameDetailView: View {
                     Text("No DNA available for this item.").foregroundStyle(.secondary)
                 }
 
+                GroupBox("Launch (controlled, real process)") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Runs the selected user-installed runtime executable with this game's .exe as argument. No shell, no download, no system changes. Uses a per-game Wine prefix under NOVA's data folder. Real exit/CPU/RAM/log tail are recorded; in-app GPU frame capture is not implemented.")
+                            .font(.caption).foregroundStyle(.secondary)
+                        let runtimes = model.availableRuntimeExecutables()
+                        if runtimes.isEmpty {
+                            Text("No runtime executable detected. Install Wine/CrossOver/GPTK yourself and press Discover Runtimes.")
+                                .font(.caption).foregroundStyle(.orange)
+                        } else {
+                            Picker("Runtime executable", selection: $model.selectedRuntimeExecutable) {
+                                Text("Select...").tag("")
+                                ForEach(runtimes, id: \.self) { p in
+                                    Text(p).tag(p)
+                                }
+                            }
+                        }
+                        HStack {
+                            Button("Launch with runtime") {
+                                Task { await model.startLaunch(game: game) }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(model.launchBusy || model.selectedRuntimeExecutable.isEmpty)
+                            Button("Refresh launches") { Task { await model.refreshLaunches(gameID: game.id) } }
+                        }
+                        let gameLaunches = model.launches.filter { $0["game_id"]?.stringValue == game.id }
+                        if gameLaunches.isEmpty {
+                            Text("No launches recorded for this game yet.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        } else {
+                            ForEach(Array(gameLaunches.prefix(5).enumerated()), id: \.offset) { _, l in
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack {
+                                        Text(l["status"]?.stringValue ?? "?").font(.caption).bold()
+                                        Spacer()
+                                        if l["status"]?.stringValue == "running" {
+                                            Button("Stop") {
+                                                let id = l["id"]?.stringValue ?? ""
+                                                Task { await model.stopLaunch(id: id, gameID: game.id) }
+                                            }.font(.caption)
+                                        }
+                                        Button("Refresh") {
+                                            let id = l["id"]?.stringValue ?? ""
+                                            Task { await model.refreshLaunchStatus(id: id, gameID: game.id) }
+                                        }.font(.caption)
+                                    }
+                                    Text("id: \(String((l["id"]?.stringValue ?? "").prefix(8)))  pid: \(l["pid"]?.doubleValue.map { String(Int($0)) } ?? "-")  exit: \(l["exit_code"]?.doubleValue.map { String(Int($0)) } ?? "-")  signal: \(l["signal"]?.doubleValue.map { String(Int($0)) } ?? "-")")
+                                        .font(.caption2).foregroundStyle(.secondary)
+                                    Text("duration: \(l["duration_ms"]?.doubleValue.map { String(Int($0)) + " ms" } ?? "-")  peak RSS: \(bytes(l["peak_rss_bytes"]?.doubleValue))  avg CPU: \(l["avg_cpu_percent"]?.doubleValue.map { String(format: "%.1f%%", $0) } ?? "-")  samples: \(l["samples"]?.doubleValue.map { String(Int($0)) } ?? "0")")
+                                        .font(.caption2).foregroundStyle(.secondary)
+                                    if let err = l["error"]?.stringValue, !err.isEmpty {
+                                        Text("error: \(err)").font(.caption2).foregroundStyle(.red).lineLimit(3)
+                                    }
+                                    if let tail = l["stderr_tail"]?.stringValue, !tail.isEmpty {
+                                        DisclosureGroup("stderr tail") {
+                                            Text(tail).font(.system(.caption2, design: .monospaced)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                                        }
+                                    }
+                                    if let tail = l["stdout_tail"]?.stringValue, !tail.isEmpty {
+                                        DisclosureGroup("stdout tail") {
+                                            Text(tail).font(.system(.caption2, design: .monospaced)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                                        }
+                                    }
+                                }
+                                .padding(6)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(.quaternary.opacity(0.25))
+                                .clipShape(RoundedRectangle(cornerRadius: 6))
+                            }
+                        }
+                    }
+                    .padding(.top, 4)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
                 // Diagnósticos previos vinculados a este juego
                 let gameReports = model.reports.filter { $0.gameId == game.id }
                 if !gameReports.isEmpty {
@@ -453,6 +538,12 @@ struct GameDetailView: View {
                 }
             }.padding()
         }
+        .task(id: game.id) {
+            if model.selectedRuntimeExecutable.isEmpty {
+                model.selectedRuntimeExecutable = model.availableRuntimeExecutables().first ?? ""
+            }
+            await model.refreshLaunches(gameID: game.id)
+        }
     }
 
     func dnaRow(_ k: String, _ v: String?) -> some View {
@@ -471,7 +562,7 @@ struct RuntimesView: View {
             }.padding()
             if let runtimes = model.runtimes?["runtimes"]?.arrayValue {
                 if runtimes.isEmpty {
-                    ContentUnavailableView("No runtimes detected", systemImage: "shippingbox", description: Text("NOVA checked common locations for Wine/CrossOver/GPTK/Whisky. Install a supported runtime to enable future launch features."))
+                    ContentUnavailableView("No runtimes detected", systemImage: "shippingbox", description: Text("NOVA checked common locations for Wine/CrossOver/GPTK/Whisky. Install a user-licensed runtime yourself; NOVA never downloads or bundles runtimes."))
                         .padding()
                 } else {
                     List(runtimes.indices, id: \.self) { i in
@@ -485,6 +576,12 @@ struct RuntimesView: View {
                             Text(r["path"]?.stringValue ?? "").font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
                             Text("Version: \(r["version"]?.stringValue ?? "unknown")  •  Confidence: \(r["confidence"]?.stringValue ?? "?")")
                                 .font(.caption).foregroundStyle(.secondary)
+                            if let lic = r["license"]?.stringValue, !lic.isEmpty {
+                                Text("License: \(lic)").font(.caption2).foregroundStyle(.secondary)
+                            }
+                            if let redist = r["redistribution"]?.stringValue, !redist.isEmpty {
+                                Text("Redistribution: \(redist)").font(.caption2).foregroundStyle(.secondary)
+                            }
                         }.padding(.vertical, 4)
                     }
                 }
@@ -648,7 +745,7 @@ struct SettingsView: View {
     var body: some View {
         Form {
             Section("NOVA PLAY") {
-                LabeledContent("Version", value: "0.4.0 (Compatibility Network)")
+                LabeledContent("Version", value: "0.5.0 (Ollama + launch monitor + frame logs)")
                 LabeledContent("Mode", value: "Local-first / Evidence-driven")
                 LabeledContent("Core", value: model.status)
             }
@@ -661,12 +758,81 @@ struct SettingsView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section("Limitations") {
-                Text("NOVA does not launch games or measure FPS itself yet. AutoLab only stores benchmark results imported from real measurements, and Performance Autopilot records reversible proposals without modifying system settings. Intelligence explanations come from a deterministic local provider that only cites supplied evidence; an optional local LLM works only against a model server you run on this Mac at a loopback address (no cloud provider). Compatibility Network exchanges signed/sealed JSON files you import and export yourself: there is no sync server and no telemetry.")
+                Text("NOVA can launch a game through a user-installed runtime (Wine/CrossOver/GPTK) with a controlled prefix and real process/resource/log monitoring; no runtime is bundled/downloaded and real Wine validation depends on the runtime installed by the user. NOVA does not capture in-app GPU frames yet; AutoLab accepts imported real benchmark JSON and real frame-time logs (PresentMon/NOVA CSV) and computes FPS/1%/0.1%/stutter locally. Performance Autopilot records reversible proposals without modifying system settings. Intelligence uses a deterministic evidence-bound provider by default; optional local LLM works only with a loopback Ollama/OpenAI-compatible server you run (no cloud). Compatibility Network exchanges signed/sealed JSON files manually; no sync server, no telemetry.")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
         .padding()
+    }
+}
+
+
+extension AppModel {
+    func refreshLaunches(gameID: String? = nil) async {
+        do {
+            var params: [String: Any] = [:]
+            if let gameID { params["game_id"] = gameID }
+            let res = try await core.call(method: "launch.list", params: params)
+            launches = res["launches"]?.arrayValue ?? []
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    func startLaunch(game: GameItem) async {
+        error = nil
+        let runtime = selectedRuntimeExecutable.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !runtime.isEmpty else {
+            error = "Select an installed runtime executable first (Runtimes page shows detected ones)."
+            status = "Launch failed"
+            return
+        }
+        launchBusy = true
+        status = "Launching \(game.name)..."
+        do {
+            let params: [String: Any] = [
+                "game_id": game.id,
+                "runtime_executable": runtime,
+                "runtime_kind": "wine"
+            ]
+            let res = try await core.call(method: "launch.start", params: params)
+            let id = res["launch"]?["id"]?.stringValue ?? "?"
+            status = "Launch started (\(id.prefix(8))) — monitor below"
+            await refreshLaunches(gameID: game.id)
+        } catch {
+            self.error = error.localizedDescription
+            status = "Launch failed"
+        }
+        launchBusy = false
+    }
+
+    func stopLaunch(id: String, gameID: String) async {
+        error = nil
+        do {
+            _ = try await core.call(method: "launch.stop", params: ["id": id])
+            status = "Stop requested"
+            // Give the monitor a moment to record the final state.
+            try? await Task.sleep(nanoseconds: 700_000_000)
+            await refreshLaunches(gameID: gameID)
+        } catch {
+            self.error = error.localizedDescription
+            status = "Stop failed"
+        }
+    }
+
+    func refreshLaunchStatus(id: String, gameID: String) async {
+        do {
+            _ = try await core.call(method: "launch.status", params: ["id": id])
+            await refreshLaunches(gameID: gameID)
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    func availableRuntimeExecutables() -> [String] {
+        let arr = runtimes?["runtimes"]?.arrayValue ?? []
+        return arr.compactMap { $0["path"]?.stringValue }.filter { !$0.isEmpty }
     }
 }
 

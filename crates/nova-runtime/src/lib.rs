@@ -5,6 +5,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use uuid::Uuid;
 
+pub mod launch;
+pub use launch::{
+    new_registry, request_stop, shutdown_all, spawn_launch, validate_executable,
+    validate_extra_args, ActiveLaunch, LaunchRegistry, LaunchResult, LaunchSpec, MAX_LAUNCH_TIMEOUT_SECS,
+};
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimeInstallation {
     pub id: String,
@@ -18,7 +24,31 @@ pub struct RuntimeInstallation {
     pub source: String,
     pub confidence: String,
     pub notes: Vec<String>,
+    /// Known license of the runtime software (informational, from the audit
+    /// documented in `docs/architecture/RUNTIME_LICENSE_AUDIT.md`).
+    #[serde(default)]
+    pub license: Option<String>,
+    /// Redistribution guidance. NOVA never bundles, downloads, or installs
+    /// runtimes; this is shown so users know the boundary before integration.
+    #[serde(default)]
+    pub redistribution: Option<String>,
 }
+
+pub const WINE_LICENSE: &str = "LGPL-2.1-or-later (WineHQ)";
+pub const WINE_REDISTRIBUTION: &str =
+    "Redistributable only with LGPL compliance (source offer, license notices). NOVA does not bundle, download or install Wine.";
+pub const CROSSOVER_LICENSE: &str =
+    "Proprietary (CodeWeavers CrossOver EULA); bundled Wine components are LGPL-2.1-or-later";
+pub const CROSSOVER_REDISTRIBUTION: &str =
+    "Not redistributable. User-installed with a valid CrossOver license; NOVA only detects it.";
+pub const GPTK_LICENSE: &str =
+    "Apple Game Porting Toolkit license (proprietary; D3DMetal framework); repo resources Apache-2.0";
+pub const GPTK_REDISTRIBUTION: &str =
+    "Not redistributable by NOVA. Apple's GPTK license limits distribution to non-commercial purposes; user downloads it from Apple.";
+pub const WHISKY_LICENSE: &str =
+    "MIT (Whisky app); bundled Wine is LGPL-2.1-or-later; D3DMetal is Apple proprietary";
+pub const WHISKY_REDISTRIBUTION: &str =
+    "Unmaintained upstream (Homebrew cask disabled). Do not bundle D3DMetal; user-installed only.";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimeDiscoveryReport {
@@ -76,6 +106,13 @@ fn push_if_exists(
         return;
     }
     let version = cmd_version(&p, version_args);
+    let (license, redistribution) = match kind {
+        "wine" => (WINE_LICENSE, WINE_REDISTRIBUTION),
+        "crossover" => (CROSSOVER_LICENSE, CROSSOVER_REDISTRIBUTION),
+        "gptk" => (GPTK_LICENSE, GPTK_REDISTRIBUTION),
+        "whisky" => (WHISKY_LICENSE, WHISKY_REDISTRIBUTION),
+        _ => ("Unknown", "Unknown; verify before integration."),
+    };
     out.push(RuntimeInstallation {
         id: Uuid::new_v4().to_string(),
         kind: kind.to_string(),
@@ -88,6 +125,8 @@ fn push_if_exists(
         source: source.to_string(),
         confidence: "high".to_string(),
         notes: notes.into_iter().map(|s| s.to_string()).collect(),
+        license: Some(license.to_string()),
+        redistribution: Some(redistribution.to_string()),
     });
 }
 
@@ -190,6 +229,8 @@ pub fn discover() -> RuntimeDiscoveryReport {
                 source: "PATH".into(),
                 confidence: "high".into(),
                 notes: vec!["Version/capabilities are best-effort; no launch test performed.".into()],
+                license: Some(WINE_LICENSE.into()),
+                redistribution: Some(WINE_REDISTRIBUTION.into()),
             });
         }
     }
@@ -235,6 +276,8 @@ pub fn discover() -> RuntimeDiscoveryReport {
             source: "app_bundle".into(),
             confidence: "medium".into(),
             notes: vec!["App bundle detected; bundled wine binary not found at common path.".into()],
+            license: Some(CROSSOVER_LICENSE.into()),
+            redistribution: Some(CROSSOVER_REDISTRIBUTION.into()),
         });
     }
 
@@ -258,6 +301,8 @@ pub fn discover() -> RuntimeDiscoveryReport {
                 source: "known_path".into(),
                 confidence: "medium".into(),
                 notes: vec!["GPTK detected by path; capabilities require manual verification.".into()],
+                license: Some(GPTK_LICENSE.into()),
+                redistribution: Some(GPTK_REDISTRIBUTION.into()),
             });
         }
     }
@@ -277,6 +322,8 @@ pub fn discover() -> RuntimeDiscoveryReport {
             source: "app_bundle".into(),
             confidence: "medium".into(),
             notes: vec!["Whisky app detected; NOVA does not control Whisky.".into()],
+            license: Some(WHISKY_LICENSE.into()),
+            redistribution: Some(WHISKY_REDISTRIBUTION.into()),
         });
     }
 
@@ -328,6 +375,7 @@ mod tests {
             id: "x".into(), kind: "wine".into(), name: "test".into(), path: p.to_string_lossy().to_string(),
             version: None, arch_support: vec!["x86_64".into()], graphics_backends: vec!["wined3d".into()],
             detected_at: "now".into(), source: "test".into(), confidence: "high".into(), notes: vec![],
+            license: None, redistribution: None,
         };
         let probes = probe_backends(&[rt]);
         assert_eq!(probes.len(), KNOWN_BACKENDS.len());
@@ -340,11 +388,13 @@ mod tests {
             id: "a".into(), kind: "wine".into(), name: "wine".into(), path: "/same/path".into(),
             version: None, arch_support: vec![], graphics_backends: vec![],
             detected_at: "".into(), source: "".into(), confidence: "".into(), notes: vec![],
+            license: None, redistribution: None,
         };
         let rt2 = RuntimeInstallation {
             id: "b".into(), kind: "wine".into(), name: "wine2".into(), path: "/same/path".into(),
             version: None, arch_support: vec![], graphics_backends: vec![],
             detected_at: "".into(), source: "".into(), confidence: "".into(), notes: vec![],
+            license: None, redistribution: None,
         };
         let mut v = vec![rt1.clone(), rt2.clone()];
         let mut seen = HashSet::new();

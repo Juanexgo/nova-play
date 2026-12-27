@@ -474,3 +474,8 @@ Phase 7 tables (migration version 4):
 - `trusted_keys(key_id TEXT PK, public_key_hex TEXT, label TEXT, added_at TEXT)` — user-local trusted Ed25519 public keys.
 
 Migration `INSERT OR IGNORE` statements make re-running schema init idempotent. Every mutating operation in all flows writes to `audit_log` with actor `nova-core` (Phase 7 actions: `network.export_passport`, `network.import_passport`, `network.delete_passport`, `network.import_profile`, `network.delete_profile`, `network.add_trusted_key`, `network.remove_trusted_key`).
+
+## Phase 8 additions (schema v5)
+- `settings(key TEXT PRIMARY KEY, value TEXT, updated_at TEXT)`: local settings. Current key: `llm.model` (selected Ollama model; `NOVA_LLM_MODEL` env overrides).
+- `launches`: controlled launch records (`id`, `game_id`, `game_name`, `game_path`, `runtime_executable`, `runtime_kind`, `prefix_dir`, `extra_args_json`, `status` running|exited|failed|cancelled|timed_out, `pid`, `started_at/ended_at/duration_ms`, `exit_code/signal`, `stdout_tail/stderr_tail`, `peak_rss_bytes/peak_cpu_percent/avg_cpu_percent/samples`, `error`).
+- IPC additions: `intelligence.llm_status`, `intelligence.set_llm_model`, `launch.start|stop|status|list`, `benchmark.analyze_frame_log`.

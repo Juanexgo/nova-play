@@ -44,7 +44,7 @@ struct IPCError: Codable {
     let message: String
 }
 
-enum JSONValue: Codable {
+enum JSONValue: Codable, Sendable {
     case object([String: JSONValue])
     case array([JSONValue])
     case string(String)

@@ -3,11 +3,13 @@ use nova_adaptive::{
     AdaptiveError, OptimizationProposal, OptimizationRecord, PerformanceAutopilot,
 };
 use nova_ai::{
-    EvidenceItem, ExplanationRequest, ProviderError, ProviderRegistry, LOCAL_PROVIDER_ID,
+    list_local_models, EvidenceItem, ExplanationRequest, LocalLlmConfig, ProviderError,
+    ProviderRegistry, LOCAL_PROVIDER_ID,
 };
 use nova_autolab::{
     Experiment, ExperimentConfiguration, ExperimentEngine, ExperimentStatus,
 };
+use nova_benchmark::{analyze_frame_log, BenchmarkError};
 use nova_compatibility::{generate as generate_report, CompatibilityReport, Recommendation};
 use nova_failure_intelligence::{
     classify as classify_failure, rule_catalog as failure_rule_catalog, FailureInput,
@@ -22,7 +24,11 @@ use nova_network::{
     TrustedKeyRecord, MAX_LIST_ITEMS, MAX_SHORT_CHARS, MAX_TEXT_CHARS,
 };
 use nova_performance::BenchmarkResult;
-use nova_runtime::{discover as discover_runtimes, probe_backends};
+use nova_runtime::{
+    discover as discover_runtimes, new_registry, probe_backends, request_stop, shutdown_all,
+    spawn_launch, validate_executable, validate_extra_args, LaunchRegistry, LaunchResult,
+    LaunchSpec, MAX_LAUNCH_TIMEOUT_SECS,
+};
 use nova_shader_intelligence::{
     catalog as shader_issue_catalog, diagnose as diagnose_shader_issues, ShaderDiagnosisInput,
 };
@@ -30,7 +36,8 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{self, BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 use uuid::Uuid;
 
 type HandlerError = (String, String, Option<Value>);
@@ -38,6 +45,8 @@ type HandlerResult = Result<Value, HandlerError>;
 
 struct AppState {
     db: Connection,
+    db_path: PathBuf,
+    launches: LaunchRegistry,
 }
 
 fn main() {
@@ -50,20 +59,31 @@ fn main() {
         let _ = fs::create_dir_all(parent);
     }
 
-    let db = match Connection::open(&db_path) {
+        let db = match Connection::open(&db_path) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("nova-core: failed to open db {}: {e}", db_path.display());
             std::process::exit(1);
         }
     };
+    let _ = db.busy_timeout(Duration::from_secs(3));
     if let Err(e) = init_db(&db) {
         eprintln!("nova-core: failed to init db: {e}");
         std::process::exit(1);
     }
+    // Lanzamentos que quedaron en "running" dun proceso anterior que morreu
+    // sen pechar: márcanse honestamente como fallidos.
+    let _ = db.execute(
+        "UPDATE launches SET status='failed', ended_at=?1, error=COALESCE(error, 'nova-core stopped before this launch finished') WHERE status='running'",
+        params![Utc::now().to_rfc3339()],
+    );
 
     log::info!("nova-core started, db={}", db_path.display());
-    let mut state = AppState { db };
+    let mut state = AppState {
+        db,
+        db_path,
+        launches: new_registry(),
+    };
 
     let stdin = io::stdin();
     let mut stdout = io::stdout();
@@ -93,6 +113,13 @@ fn main() {
         let res = handle_request(&mut state, &req);
         let _ = writeln!(stdout, "{}", serde_json::to_string(&res).unwrap());
         let _ = stdout.flush();
+    }
+    // Ao pechar o core, sinala todos os lanzamentos activos (SIGTERM ao
+    // grupo) para non deixar procesos orfos.
+    let active = shutdown_all(&state.launches);
+    if active > 0 {
+        log::info!("nova-core closing: requested stop for {active} active launch(es)");
+        std::thread::sleep(Duration::from_millis(500));
     }
 }
 
@@ -130,9 +157,12 @@ fn init_db(db: &Connection) -> rusqlite::Result<()> {
          CREATE TABLE IF NOT EXISTS passports (id TEXT PRIMARY KEY, created_at TEXT NOT NULL, cached_at TEXT NOT NULL, origin TEXT NOT NULL, game_fingerprint TEXT NOT NULL, game_name TEXT NOT NULL, report_id TEXT, digest TEXT NOT NULL, payload_json TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS community_profiles (id TEXT PRIMARY KEY, imported_at TEXT NOT NULL, game_fingerprint TEXT NOT NULL, game_name TEXT NOT NULL, outcome TEXT NOT NULL, execution_tested INTEGER NOT NULL, signature_status TEXT NOT NULL, trust_level TEXT NOT NULL, key_id TEXT, profile_hash TEXT NOT NULL, trust_json TEXT NOT NULL, payload_json TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS trusted_keys (key_id TEXT PRIMARY KEY, public_key_hex TEXT NOT NULL, label TEXT, added_at TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS launches (id TEXT PRIMARY KEY, game_id TEXT NOT NULL, game_name TEXT NOT NULL, game_path TEXT NOT NULL, runtime_executable TEXT NOT NULL, runtime_kind TEXT, prefix_dir TEXT NOT NULL, extra_args_json TEXT NOT NULL, status TEXT NOT NULL, pid INTEGER, started_at TEXT NOT NULL, ended_at TEXT, duration_ms INTEGER, exit_code INTEGER, signal INTEGER, stdout_tail TEXT, stderr_tail TEXT, peak_rss_bytes INTEGER, peak_cpu_percent REAL, avg_cpu_percent REAL, samples INTEGER, error TEXT);
          INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (2, datetime('now'));
          INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (3, datetime('now'));
          INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (4, datetime('now'));
+         INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (5, datetime('now'));
         ",
     )?;
     Ok(())
@@ -150,6 +180,30 @@ fn audit(db: &Connection, action: &str, target: Option<&str>, details: Value) {
             details.to_string()
         ],
     );
+}
+
+fn get_setting(db: &Connection, key: &str) -> Option<String> {
+    db.query_row(
+        "SELECT value FROM settings WHERE key=?1",
+        params![key],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+}
+
+fn set_setting(db: &Connection, key: &str, value: &str) -> rusqlite::Result<()> {
+    db.execute(
+        "INSERT INTO settings(key, value, updated_at) VALUES (?1,?2,?3) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+        params![key, value, Utc::now().to_rfc3339()],
+    )?;
+    Ok(())
+}
+
+fn delete_setting(db: &Connection, key: &str) -> rusqlite::Result<()> {
+    db.execute("DELETE FROM settings WHERE key=?1", params![key])?;
+    Ok(())
 }
 
 fn invalid_params(msg: impl Into<String>) -> HandlerError {
@@ -218,7 +272,11 @@ fn handle_request(state: &mut AppState, req: &nova_ipc::Request) -> Response {
         "adaptive.get_records" => handle_adaptive_get_records(&state.db),
         "adaptive.pending_proposals" => handle_adaptive_pending_proposals(&state.db),
         // Intelligence Layer (Phase 6)
-        "intelligence.providers" => handle_intelligence_providers(),
+        "intelligence.providers" => handle_intelligence_providers(&state.db),
+        "intelligence.llm_status" => handle_intelligence_llm_status(&state.db),
+        "intelligence.set_llm_model" => {
+            handle_intelligence_set_llm_model(&mut state.db, &req.params)
+        }
         "intelligence.failure_rules" => handle_intelligence_failure_rules(),
         "intelligence.shader_catalog" => handle_intelligence_shader_catalog(),
         "intelligence.classify_failure" => {
@@ -245,6 +303,19 @@ fn handle_request(state: &mut AppState, req: &nova_ipc::Request) -> Response {
         "network.add_trusted_key" => handle_network_add_trusted_key(&mut state.db, &req.params),
         "network.remove_trusted_key" => {
             handle_network_remove_trusted_key(&mut state.db, &req.params)
+        }
+        // Tested launch + monitoring (M9) and frame-log analysis (M10)
+        "launch.start" => handle_launch_start(
+            &mut state.db,
+            &state.db_path,
+            &state.launches,
+            &req.params,
+        ),
+        "launch.stop" => handle_launch_stop(&state.db, &state.launches, &req.params),
+        "launch.status" => handle_launch_status(&state.db, &req.params),
+        "launch.list" => handle_launch_list(&state.db, &req.params),
+        "benchmark.analyze_frame_log" => {
+            handle_benchmark_analyze_frame_log(&mut state.db, &req.params)
         }
         _ => Err((
             "UNKNOWN_METHOD".to_string(),
@@ -1664,14 +1735,157 @@ fn append_benchmark_evidence(result: &BenchmarkResult, out: &mut Vec<EvidenceIte
 
 // ----- Intelligence Layer handlers (Phase 6) -----
 
-fn handle_intelligence_providers() -> HandlerResult {
-    let registry = ProviderRegistry::with_defaults();
+const LLM_MODEL_SETTING: &str = "llm.model";
+
+fn stored_llm_model(db: &Connection) -> Option<String> {
+    get_setting(db, LLM_MODEL_SETTING)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn env_llm_model() -> Option<String> {
+    std::env::var("NOVA_LLM_MODEL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Rexistro de provedores para esta base de datos: `local-evidence` sempre, e
+/// `local-llm` co modelo de `NOVA_LLM_MODEL` ou, se non está definido, co
+/// modelo de Ollama escollido na UI e gardado en `settings`.
+fn provider_registry(db: &Connection) -> ProviderRegistry {
+    let stored = stored_llm_model(db);
+    ProviderRegistry::with_defaults_and_model(stored.as_deref())
+}
+
+fn handle_intelligence_providers(db: &Connection) -> HandlerResult {
+    let registry = provider_registry(db);
     let providers: Vec<Value> = registry
         .list()
         .into_iter()
         .map(|p| serde_json::to_value(p).unwrap_or(json!({})))
         .collect();
     Ok(json!({ "providers": providers }))
+}
+
+fn llm_status_payload(db: &Connection) -> Value {
+    let env_model = env_llm_model();
+    let stored_model = stored_llm_model(db);
+    let effective_model = env_model.clone().or_else(|| stored_model.clone());
+    let source = if env_model.is_some() {
+        "env"
+    } else if stored_model.is_some() {
+        "stored"
+    } else {
+        "none"
+    };
+    // Sonda de só lectura ao servidor local (Ollama /api/tags ou /models).
+    let probe = LocalLlmConfig::probe_config(stored_model.as_deref());
+    let (server_reachable, models, probe_error) = match list_local_models(&probe) {
+        Ok(models) => (
+            true,
+            serde_json::to_value(models).unwrap_or_else(|_| json!([])),
+            None,
+        ),
+        Err(e) => (false, json!([]), Some(e)),
+    };
+    let api = match probe.api {
+        nova_ai::LocalLlmApi::Ollama => "ollama",
+        nova_ai::LocalLlmApi::OpenAiCompatible => "openai",
+    };
+    let mut notes = vec![
+        "Local LLM is optional: only a server listening on 127.0.0.1 / localhost / ::1 is ever contacted; no cloud endpoint is supported.".to_string(),
+        "NOVA never downloads models or starts Ollama; start it yourself (e.g. 'ollama serve') and install a model (e.g. 'ollama pull qwen3:4b-instruct-2507-q4_K_M').".to_string(),
+    ];
+    if env_model.is_some() {
+        let mut note = "NOVA_LLM_MODEL is set in the environment and has priority over the model selected in the app.".to_string();
+        if let Some(stored) = &stored_model {
+            if Some(stored) != env_model.as_ref() {
+                note.push_str(&format!(
+                    " The saved selection '{stored}' is kept but not used while the environment variable is set."
+                ));
+            }
+        }
+        notes.push(note);
+    }
+    if effective_model.is_none() {
+        notes.push(
+            "No local model is configured yet: pick an installed model from the list (or set NOVA_LLM_MODEL)."
+                .to_string(),
+        );
+    }
+    let recommended_model = models
+        .as_array()
+        .and_then(|arr| {
+            arr.iter().find_map(|m| {
+                let name = m.get("name").and_then(|v| v.as_str())?;
+                let n = name.to_ascii_lowercase();
+                let good = (n.contains("qwen") && n.contains("instruct")) || n.contains("instruct");
+                let bad = n.contains("llama3.2") && !n.contains("instruct");
+                if good && !bad { Some(name.to_string()) } else { None }
+            }).or_else(|| {
+                // Fall back to first non-empty model name.
+                arr.iter().find_map(|m| m.get("name").and_then(|v| v.as_str()).map(|s| s.to_string()))
+            })
+        });
+    json!({
+        "env_model": env_model,
+        "stored_model": stored_model,
+        "effective_model": effective_model,
+        "recommended_model": recommended_model,
+        "source": source,
+        "api": api,
+        "base_url": probe.base_url,
+        "timeout_secs": probe.timeout_secs,
+        "server_reachable": server_reachable,
+        "models": models,
+        "probe_error": probe_error,
+        "provider_available": effective_model.is_some(),
+        "notes": notes,
+    })
+}
+
+fn handle_intelligence_llm_status(db: &Connection) -> HandlerResult {
+    Ok(llm_status_payload(db))
+}
+
+fn handle_intelligence_set_llm_model(db: &mut Connection, params_val: &Value) -> HandlerResult {
+    let model_value = params_val
+        .get("model")
+        .ok_or_else(|| invalid_params("Missing 'model' (a model name string or null to clear)"))?;
+    let new_model: Option<String> = match model_value {
+        Value::Null => None,
+        Value::String(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                None
+            } else {
+                if t.chars().count() > 200 {
+                    return Err(invalid_params(
+                        "model name must be at most 200 characters",
+                    ));
+                }
+                if t.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                    return Err(invalid_params(
+                        "model name must not contain whitespace or control characters",
+                    ));
+                }
+                Some(t.to_string())
+            }
+        }
+        _ => return Err(invalid_params("'model' must be a string or null")),
+    };
+    match &new_model {
+        Some(model) => set_setting(db, LLM_MODEL_SETTING, model).map_err(db_error)?,
+        None => delete_setting(db, LLM_MODEL_SETTING).map_err(db_error)?,
+    }
+    audit(
+        db,
+        "intelligence.set_llm_model",
+        Some(LLM_MODEL_SETTING),
+        json!({ "model": new_model, "cleared": new_model.is_none() }),
+    );
+    Ok(llm_status_payload(db))
 }
 
 fn handle_intelligence_failure_rules() -> HandlerResult {
@@ -1920,7 +2134,7 @@ fn handle_intelligence_explain(db: &mut Connection, params_val: &Value) -> Handl
         constraints,
     };
 
-    let registry = ProviderRegistry::with_defaults();
+    let registry = provider_registry(db);
     let explanation = registry
         .explain(&provider_id, &request)
         .map_err(provider_error)?;
@@ -2831,6 +3045,424 @@ fn handle_network_remove_trusted_key(db: &mut Connection, params_val: &Value) ->
     }))
 }
 
+// ----- Tested launch + monitoring (M9) -----
+
+const LAUNCH_COLUMNS: &str = "id, game_id, game_name, game_path, runtime_executable, runtime_kind, prefix_dir, extra_args_json, status, pid, started_at, ended_at, duration_ms, exit_code, signal, stdout_tail, stderr_tail, peak_rss_bytes, peak_cpu_percent, avg_cpu_percent, samples, error";
+
+fn prefix_root(db_path: &Path) -> PathBuf {
+    if let Ok(p) = std::env::var("NOVA_PREFIX_ROOT") {
+        let t = p.trim();
+        if !t.is_empty() {
+            return PathBuf::from(t);
+        }
+    }
+    db_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .join("prefixes")
+}
+
+fn launch_row_to_json(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    let extra_args_json: String = row.get(7)?;
+    let extra_args: Value = serde_json::from_str(&extra_args_json).unwrap_or_else(|_| json!([]));
+    Ok(json!({
+        "id": row.get::<_, String>(0)?,
+        "game_id": row.get::<_, String>(1)?,
+        "game_name": row.get::<_, String>(2)?,
+        "game_path": row.get::<_, String>(3)?,
+        "runtime_executable": row.get::<_, String>(4)?,
+        "runtime_kind": row.get::<_, String>(5)?,
+        "prefix_dir": row.get::<_, String>(6)?,
+        "extra_args": extra_args,
+        "status": row.get::<_, String>(8)?,
+        "pid": row.get::<_, Option<i64>>(9)?,
+        "started_at": row.get::<_, String>(10)?,
+        "ended_at": row.get::<_, Option<String>>(11)?,
+        "duration_ms": row.get::<_, Option<i64>>(12)?,
+        "exit_code": row.get::<_, Option<i64>>(13)?,
+        "signal": row.get::<_, Option<i64>>(14)?,
+        "stdout_tail": row.get::<_, Option<String>>(15)?,
+        "stderr_tail": row.get::<_, Option<String>>(16)?,
+        "peak_rss_bytes": row.get::<_, Option<i64>>(17)?,
+        "peak_cpu_percent": row.get::<_, Option<f64>>(18)?,
+        "avg_cpu_percent": row.get::<_, Option<f64>>(19)?,
+        "samples": row.get::<_, Option<i64>>(20)?,
+        "error": row.get::<_, Option<String>>(21)?,
+    }))
+}
+
+fn load_launch(db: &Connection, id: &str) -> Result<Option<Value>, HandlerError> {
+    let sql = format!("SELECT {LAUNCH_COLUMNS} FROM launches WHERE id=?1");
+    db.query_row(&sql, params![id], launch_row_to_json)
+        .optional()
+        .map_err(db_error)
+}
+
+/// Executa o xogo mediante o binario de runtime escollido polo usuario:
+/// prefixo propio (`WINEPREFIX`), argumentos validados, sen shell, e
+/// monitorización de proceso/fíos nun fío aparte que rexistra o resultado.
+fn handle_launch_start(
+    db: &mut Connection,
+    db_path: &Path,
+    launches: &LaunchRegistry,
+    params_val: &Value,
+) -> HandlerResult {
+    let game_id = opt_clean_str(params_val, "game_id")
+        .ok_or_else(|| invalid_params("Missing 'game_id'"))?;
+    if game_id.len() > 100
+        || !game_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(invalid_params("Invalid 'game_id'"));
+    }
+    let (game_path_str, game_name): (String, String) = db
+        .query_row(
+            "SELECT path, display_name FROM games WHERE id=?1",
+            params![game_id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()
+        .map_err(db_error)?
+        .ok_or_else(|| {
+            (
+                "NOT_FOUND".to_string(),
+                format!("Game '{game_id}' was not found in the library"),
+                None,
+            )
+        })?;
+    let game_path = PathBuf::from(&game_path_str);
+    if !game_path.is_file() {
+        return Err((
+            "INVALID_STATE".to_string(),
+            "The game executable no longer exists at its scanned path; rescan the folder".to_string(),
+            None,
+        ));
+    }
+    if !game_path_str.to_ascii_lowercase().ends_with(".exe") {
+        return Err((
+            "INVALID_STATE".to_string(),
+            "Only scanned Windows .exe games can be launched".to_string(),
+            None,
+        ));
+    }
+
+    let runtime_executable = opt_clean_str(params_val, "runtime_executable")
+        .ok_or_else(|| invalid_params("Missing 'runtime_executable' (path to a user-installed Wine-compatible runtime binary)"))?;
+    if runtime_executable.chars().count() > 1024 {
+        return Err(invalid_params("'runtime_executable' is too long"));
+    }
+    if !Path::new(&runtime_executable).is_absolute() {
+        return Err(invalid_params(
+            "'runtime_executable' must be an absolute path",
+        ));
+    }
+    validate_executable(Path::new(&runtime_executable))
+        .map_err(|e| invalid_params(format!("runtime executable is not runnable: {e}")))?;
+
+    let extra_args: Vec<String> = match params_val.get("extra_args") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(arr)) => {
+            let mut v = Vec::with_capacity(arr.len());
+            for (i, item) in arr.iter().enumerate() {
+                let s = item
+                    .as_str()
+                    .ok_or_else(|| invalid_params(format!("extra_args[{i}] must be a string")))?;
+                v.push(s.to_string());
+            }
+            v
+        }
+        Some(_) => return Err(invalid_params("'extra_args' must be an array of strings")),
+    };
+    let extra_args = validate_extra_args(&extra_args).map_err(invalid_params)?;
+
+    let timeout_secs: Option<u64> = match params_val.get("timeout_secs") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| invalid_params("'timeout_secs' must be a positive integer"))?;
+            if n == 0 || n > MAX_LAUNCH_TIMEOUT_SECS {
+                return Err(invalid_params(format!(
+                    "'timeout_secs' must be between 1 and {MAX_LAUNCH_TIMEOUT_SECS}"
+                )));
+            }
+            Some(n)
+        }
+    };
+    let runtime_kind = clean_opt_text(
+        params_val.get("runtime_kind").and_then(|v| v.as_str()),
+        40,
+    )
+    .unwrap_or_else(|| "unknown".to_string());
+
+    let launch_id = Uuid::new_v4().to_string();
+    let started_at = Utc::now().to_rfc3339();
+    let prefix_dir = prefix_root(db_path).join(&game_id);
+    let extra_args_json = serde_json::to_string(&extra_args).unwrap_or_else(|_| "[]".into());
+    db.execute(
+        "INSERT INTO launches (id, game_id, game_name, game_path, runtime_executable, runtime_kind, prefix_dir, extra_args_json, status, started_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'running',?9)",
+        params![
+            launch_id,
+            game_id,
+            game_name,
+            game_path_str,
+            runtime_executable,
+            runtime_kind,
+            prefix_dir.to_string_lossy(),
+            extra_args_json,
+            started_at
+        ],
+    )
+    .map_err(db_error)?;
+
+    let spec = LaunchSpec {
+        launch_id: launch_id.clone(),
+        game_path: game_path.clone(),
+        runtime_executable: PathBuf::from(&runtime_executable),
+        extra_args,
+        prefix_dir,
+        timeout_secs,
+    };
+    let db_path_owned = db_path.to_path_buf();
+    let id_for_thread = launch_id.clone();
+    let spawned = spawn_launch(
+        spec,
+        launches,
+        Box::new(move |result| finalize_launch(&db_path_owned, &id_for_thread, result)),
+    );
+    match spawned {
+        Ok(pid) => {
+            db.execute(
+                "UPDATE launches SET pid=?1 WHERE id=?2",
+                params![pid as i64, launch_id],
+            )
+            .map_err(db_error)?;
+            audit(
+                db,
+                "launch.start",
+                Some(&launch_id),
+                json!({
+                    "game_id": game_id,
+                    "runtime_kind": runtime_kind,
+                    "pid": pid,
+                    "timeout_secs": timeout_secs,
+                }),
+            );
+            let launch = load_launch(db, &launch_id)?
+                .ok_or_else(|| ("DB_ERROR".to_string(), "launch row disappeared".to_string(), None))?;
+            Ok(json!({ "launch": launch }))
+        }
+        Err(e) => {
+            let ended_at = Utc::now().to_rfc3339();
+            let _ = db.execute(
+                "UPDATE launches SET status='failed', ended_at=?1, error=?2 WHERE id=?3",
+                params![ended_at, e, launch_id],
+            );
+            audit(
+                db,
+                "launch.start",
+                Some(&launch_id),
+                json!({ "game_id": game_id, "status": "failed", "error": e }),
+            );
+            Err((
+                "LAUNCH_FAILED".to_string(),
+                e,
+                Some(json!({ "launch_id": launch_id })),
+            ))
+        }
+    }
+}
+
+/// Chamado desde o fío monitor cando o proceso remata (ou é cancelado).
+fn finalize_launch(db_path: &Path, launch_id: &str, result: LaunchResult) {
+    let conn = match Connection::open(db_path) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("nova-core: launch {launch_id}: cannot open db to record finish: {e}");
+            return;
+        }
+    };
+    let _ = conn.busy_timeout(Duration::from_secs(3));
+    let now = Utc::now().to_rfc3339();
+    if let Err(e) = conn.execute(
+        "UPDATE launches SET status=?1, ended_at=?2, duration_ms=?3, exit_code=?4, signal=?5, stdout_tail=?6, stderr_tail=?7, peak_rss_bytes=?8, peak_cpu_percent=?9, avg_cpu_percent=?10, samples=?11, error=?12 WHERE id=?13",
+        params![
+            result.status,
+            now,
+            result.duration_ms as i64,
+            result.exit_code,
+            result.signal,
+            result.stdout_tail,
+            result.stderr_tail,
+            result.peak_rss_bytes.map(|v| v as i64),
+            result.peak_cpu_percent,
+            result.avg_cpu_percent,
+            result.samples as i64,
+            result.error,
+            launch_id
+        ],
+    ) {
+        eprintln!("nova-core: launch {launch_id}: failed to record finish: {e}");
+        return;
+    }
+    audit(
+        &conn,
+        "launch.finish",
+        Some(launch_id),
+        json!({
+            "status": result.status,
+            "exit_code": result.exit_code,
+            "signal": result.signal,
+            "duration_ms": result.duration_ms,
+            "samples": result.samples,
+        }),
+    );
+}
+
+fn handle_launch_stop(
+    db: &Connection,
+    launches: &LaunchRegistry,
+    params_val: &Value,
+) -> HandlerResult {
+    let id = opt_clean_str(params_val, "id").ok_or_else(|| invalid_params("Missing 'id'"))?;
+    let launch = load_launch(db, &id)?
+        .ok_or_else(|| ("NOT_FOUND".to_string(), format!("Launch '{id}' not found"), None))?;
+    let status = launch["status"].as_str().unwrap_or("");
+    if status != "running" {
+        return Err((
+            "INVALID_STATE".to_string(),
+            format!("Launch '{id}' is not running (status: {status})"),
+            None,
+        ));
+    }
+    if !request_stop(launches, &id) {
+        return Err((
+            "INVALID_STATE".to_string(),
+            format!("Launch '{id}' is no longer running"),
+            None,
+        ));
+    }
+    audit(db, "launch.stop", Some(&id), json!({ "requested": true }));
+    Ok(json!({ "stop_requested": true, "id": id }))
+}
+
+fn handle_launch_status(db: &Connection, params_val: &Value) -> HandlerResult {
+    let id = opt_clean_str(params_val, "id").ok_or_else(|| invalid_params("Missing 'id'"))?;
+    let launch = load_launch(db, &id)?
+        .ok_or_else(|| ("NOT_FOUND".to_string(), format!("Launch '{id}' not found"), None))?;
+    Ok(json!({ "launch": launch }))
+}
+
+fn handle_launch_list(db: &Connection, params_val: &Value) -> HandlerResult {
+    let mut launches: Vec<Value> = Vec::new();
+    if let Some(game_id) = opt_clean_str(params_val, "game_id") {
+        let sql = format!(
+            "SELECT {LAUNCH_COLUMNS} FROM launches WHERE game_id=?1 ORDER BY started_at DESC, rowid DESC LIMIT 50"
+        );
+        let mut stmt = db.prepare(&sql).map_err(db_error)?;
+        let rows = stmt
+            .query_map(params![game_id], launch_row_to_json)
+            .map_err(db_error)?;
+        for row in rows {
+            launches.push(row.map_err(db_error)?);
+        }
+    } else {
+        let sql = format!(
+            "SELECT {LAUNCH_COLUMNS} FROM launches ORDER BY started_at DESC, rowid DESC LIMIT 50"
+        );
+        let mut stmt = db.prepare(&sql).map_err(db_error)?;
+        let rows = stmt
+            .query_map([], launch_row_to_json)
+            .map_err(db_error)?;
+        for row in rows {
+            launches.push(row.map_err(db_error)?);
+        }
+    }
+    let count = launches.len();
+    Ok(json!({ "launches": launches, "count": count }))
+}
+
+// ----- Real frame-time log analysis (M10 groundwork) -----
+
+fn handle_benchmark_analyze_frame_log(db: &mut Connection, params_val: &Value) -> HandlerResult {
+    let format_hint = opt_clean_str(params_val, "format");
+    let mut source_name = clean_opt_text(
+        params_val.get("source_name").and_then(|v| v.as_str()),
+        200,
+    );
+    let content = if let Some(c) = params_val.get("content").and_then(|v| v.as_str()) {
+        c.to_string()
+    } else if let Some(path) = opt_clean_str(params_val, "path") {
+        let p = Path::new(&path);
+        if !p.is_absolute() {
+            return Err(invalid_params("'path' must be an absolute path"));
+        }
+        let meta = std::fs::metadata(p).map_err(|e| invalid_params(format!("cannot read frame log path: {e}")))?;
+        if !meta.is_file() {
+            return Err(invalid_params("'path' must be a file"));
+        }
+        if meta.len() as usize > nova_benchmark::MAX_FRAME_LOG_BYTES {
+            return Err(invalid_params(format!(
+                "frame log is too large ({} bytes > {} bytes)",
+                meta.len(),
+                nova_benchmark::MAX_FRAME_LOG_BYTES
+            )));
+        }
+        if source_name.is_none() {
+            source_name = p.file_name().and_then(|n| n.to_str()).map(|s| s.to_string());
+        }
+        std::fs::read_to_string(p).map_err(|e| invalid_params(format!("cannot read frame log file: {e}")))?
+    } else {
+        return Err(invalid_params("Missing 'content' or 'path' (frame log text/file)")); 
+    };
+    if content.len() > nova_benchmark::MAX_FRAME_LOG_BYTES {
+        return Err(invalid_params(format!(
+            "frame log is too large ({} bytes > {} bytes)",
+            content.len(),
+            nova_benchmark::MAX_FRAME_LOG_BYTES
+        )));
+    }
+    let analysis = analyze_frame_log(&content, format_hint.as_deref(), source_name.as_deref())
+        .map_err(|e| match e {
+            BenchmarkError::InvalidInput(m) => invalid_params(m),
+            BenchmarkError::InvalidFormat(m) => ("INVALID_FORMAT".to_string(), m, None),
+        })?;
+    let duration_seconds = analysis.duration_seconds.round().max(1.0) as u64;
+    let suggested = json!({
+        "duration_seconds": duration_seconds,
+        "fps_average": analysis.fps_average,
+        "fps_1pct_lows": analysis.fps_1pct_lows,
+        "fps_0p1pct_lows": analysis.fps_0p1pct_lows,
+        "frame_time_avg_ms": analysis.frame_time_avg_ms,
+        "frame_time_p99_ms": analysis.frame_time_p99_ms,
+        "stutters_detected": analysis.stutters_detected,
+        "completed": true,
+        "confidence": "medium",
+        "source": format!("frame_log:{}", analysis.format),
+        "measurement_methodology": analysis.methodology,
+        "configuration": {
+            "frame_log_format": analysis.format,
+            "frame_count": analysis.frame_count,
+            "source_name": source_name,
+            "stutter_threshold_ms": analysis.stutter_threshold_ms,
+        },
+    });
+    audit(
+        db,
+        "benchmark.analyze_frame_log",
+        None,
+        json!({
+            "format": analysis.format,
+            "frame_count": analysis.frame_count,
+            "fps_average": analysis.fps_average,
+            "source_name": source_name,
+        }),
+    );
+    Ok(json!({ "analysis": analysis, "suggested_result": suggested }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2839,7 +3471,11 @@ mod tests {
     fn new_state() -> AppState {
         let db = Connection::open_in_memory().unwrap();
         init_db(&db).unwrap();
-        AppState { db }
+        AppState {
+            db,
+            db_path: PathBuf::new(),
+            launches: new_registry(),
+        }
     }
 
     fn call(state: &mut AppState, method: &str, params: Value) -> Response {
@@ -4146,5 +4782,377 @@ mod tests {
             )
             .unwrap();
         assert!(audit_count >= 8, "expected network audit entries, got {audit_count}");
+    }
+
+    #[test]
+    fn llm_model_setting_is_persisted_and_used_by_registry() {
+        if std::env::var("NOVA_LLM_MODEL").is_ok() {
+            // The environment overrides the stored choice by design; this test
+            // checks stored-model behaviour, so skip if the env is set.
+            return;
+        }
+        let mut state = new_state();
+        let initial = ok(call(&mut state, "intelligence.llm_status", json!({})));
+        assert_eq!(initial["source"], "none");
+        assert!(initial["effective_model"].is_null());
+        assert!(initial["stored_model"].is_null());
+        assert_eq!(initial["api"], "ollama");
+        assert_eq!(initial["base_url"], "http://127.0.0.1:11434");
+        assert!(initial["models"].is_array());
+
+        // No model selected yet → local-llm is registered but unavailable.
+        let providers = ok(call(&mut state, "intelligence.providers", json!({})));
+        let local_llm = providers["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == "local-llm")
+            .unwrap()
+            .clone();
+        assert_eq!(local_llm["available"], false);
+
+        // Validation errors.
+        assert_eq!(
+            err_code(call(&mut state, "intelligence.set_llm_model", json!({}))),
+            "INVALID_PARAMS"
+        );
+        assert_eq!(
+            err_code(call(
+                &mut state,
+                "intelligence.set_llm_model",
+                json!({ "model": "bad model with spaces" })
+            )),
+            "INVALID_PARAMS"
+        );
+        assert_eq!(
+            err_code(call(
+                &mut state,
+                "intelligence.set_llm_model",
+                json!({ "model": 42 })
+            )),
+            "INVALID_PARAMS"
+        );
+
+        // Persist a model (e.g. picked from the Ollama list in the UI).
+        let chosen = "qwen3:4b-instruct-2507-q4_K_M";
+        let after = ok(call(
+            &mut state,
+            "intelligence.set_llm_model",
+            json!({ "model": chosen }),
+        ));
+        assert_eq!(after["stored_model"], chosen);
+        assert_eq!(after["effective_model"], chosen);
+        assert_eq!(after["source"], "stored");
+        assert_eq!(after["provider_available"], true);
+
+        // Provider registry now sees local-llm as available with that model.
+        let providers = ok(call(&mut state, "intelligence.providers", json!({})));
+        let local_llm = providers["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == "local-llm")
+            .unwrap()
+            .clone();
+        assert_eq!(local_llm["available"], true);
+        assert_eq!(local_llm["model"], chosen);
+
+        // Stored model survives a fresh connection/state on the same DB file.
+        // (In-memory DBs are per-connection, so use the persisted setting row.)
+        let row: String = state
+            .db
+            .query_row(
+                "SELECT value FROM settings WHERE key='llm.model'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(row, chosen);
+        let audit_count: i64 = state
+            .db
+            .query_row(
+                "SELECT COUNT(*) FROM audit_log WHERE action='intelligence.set_llm_model'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(audit_count, 1);
+
+        // Atomically replace and clear (null / empty string).
+        let replaced = ok(call(
+            &mut state,
+            "intelligence.set_llm_model",
+            json!({ "model": "llama3.2:3b" }),
+        ));
+        assert_eq!(replaced["stored_model"], "llama3.2:3b");
+        let cleared = ok(call(
+            &mut state,
+            "intelligence.set_llm_model",
+            json!({ "model": null }),
+        ));
+        assert!(cleared["stored_model"].is_null());
+        assert_eq!(cleared["source"], "none");
+        let cleared_again = ok(call(
+            &mut state,
+            "intelligence.set_llm_model",
+            json!({ "model": "  " }),
+        ));
+        assert!(cleared_again["stored_model"].is_null());
+        let providers = ok(call(&mut state, "intelligence.providers", json!({})));
+        let local_llm = providers["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == "local-llm")
+            .unwrap();
+        assert_eq!(local_llm["available"], false);
+    }
+
+    fn file_state() -> (AppState, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("nova-core-test-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("nova.db");
+        let db = Connection::open(&db_path).unwrap();
+        let _ = db.busy_timeout(Duration::from_secs(3));
+        init_db(&db).unwrap();
+        let state = AppState {
+            db,
+            db_path: db_path.clone(),
+            launches: new_registry(),
+        };
+        (state, dir)
+    }
+
+    fn write_mock_runtime(dir: &Path, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let runtime = dir.join("mock-runtime.sh");
+        fs::write(&runtime, body).unwrap();
+        fs::set_permissions(&runtime, fs::Permissions::from_mode(0o755)).unwrap();
+        runtime
+    }
+
+    fn insert_game(state: &AppState, id: &str, path: &Path) {
+        state
+            .db
+            .execute(
+                "INSERT INTO games (id, fingerprint_sha256, path, display_name, size_bytes, source_root, last_seen_at, payload_json) VALUES (?1, NULL, ?2, ?3, 2, ?4, '2026-01-01T00:00:00Z', '{}')",
+                params![id, path.to_string_lossy(), "Game.exe", path.parent().unwrap().to_string_lossy()],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn launch_start_monitors_process_and_records_result() {
+        let (mut state, dir) = file_state();
+        let game = dir.join("Game.exe");
+        fs::write(&game, b"MZ").unwrap();
+        insert_game(&state, "game1", &game);
+        let runtime = write_mock_runtime(
+            &dir,
+            "#!/bin/sh\necho \"launched $1 $2\"\necho \"oops\" >&2\nexit 3\n",
+        );
+        let res = ok(call(
+            &mut state,
+            "launch.start",
+            json!({
+                "game_id": "game1",
+                "runtime_executable": runtime.to_string_lossy(),
+                "runtime_kind": "wine",
+                "extra_args": ["-windowed"]
+            }),
+        ));
+        let id = res["launch"]["id"].as_str().unwrap().to_string();
+        assert_eq!(res["launch"]["status"], "running");
+        assert_eq!(res["launch"]["runtime_kind"], "wine");
+        assert!(res["launch"]["pid"].as_u64().unwrap() > 0);
+        assert_eq!(
+            res["launch"]["prefix_dir"].as_str().unwrap(),
+            dir.join("prefixes").join("game1").to_string_lossy()
+        );
+
+        // Wait until the monitor thread records the finish.
+        let mut final_row = Value::Null;
+        for _ in 0..100 {
+            let st = ok(call(&mut state, "launch.status", json!({ "id": id })));
+            if st["launch"]["status"] != "running" {
+                final_row = st["launch"].clone();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(final_row["status"], "exited", "launch did not finish: {final_row}");
+        assert_eq!(final_row["exit_code"], 3);
+        assert!(final_row["duration_ms"].as_u64().is_some());
+        assert!(final_row["ended_at"].is_string());
+        let stdout = final_row["stdout_tail"].as_str().unwrap();
+        assert!(stdout.contains("launched") && stdout.contains("-windowed"), "{stdout}");
+        assert!(final_row["stderr_tail"].as_str().unwrap().contains("oops"));
+        assert!(final_row["samples"].as_u64().is_some());
+
+        // Started + finish are audited; launch is listed for the game.
+        let listed = ok(call(&mut state, "launch.list", json!({ "game_id": "game1" })));
+        assert_eq!(listed["count"], 1);
+        let audits: i64 = state
+            .db
+            .query_row(
+                "SELECT COUNT(*) FROM audit_log WHERE action IN ('launch.start','launch.finish')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(audits, 2);
+
+        // Stopping a finished launch is rejected.
+        assert_eq!(
+            err_code(call(&mut state, "launch.stop", json!({ "id": id }))),
+            "INVALID_STATE"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn launch_start_validates_inputs_and_stop_cancels() {
+        let (mut state, dir) = file_state();
+        let game = dir.join("Game.exe");
+        fs::write(&game, b"MZ").unwrap();
+        insert_game(&state, "game1", &game);
+        let not_exec = {
+            use std::os::unix::fs::PermissionsExt;
+            let p = dir.join("plain.sh");
+            fs::write(&p, "#!/bin/sh\n").unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+            p
+        };
+        // Unknown game.
+        assert_eq!(
+            err_code(call(
+                &mut state,
+                "launch.start",
+                json!({ "game_id": "nope", "runtime_executable": not_exec.to_string_lossy() })
+            )),
+            "NOT_FOUND"
+        );
+        // Relative runtime path.
+        assert_eq!(
+            err_code(call(
+                &mut state,
+                "launch.start",
+                json!({ "game_id": "game1", "runtime_executable": "wine" })
+            )),
+            "INVALID_PARAMS"
+        );
+        // Non-executable runtime.
+        assert_eq!(
+            err_code(call(
+                &mut state,
+                "launch.start",
+                json!({ "game_id": "game1", "runtime_executable": not_exec.to_string_lossy() })
+            )),
+            "INVALID_PARAMS"
+        );
+        let runtime = write_mock_runtime(&dir, "#!/bin/sh\nsleep 30\n");
+        // Bad extra args / timeout.
+        assert_eq!(
+            err_code(call(
+                &mut state,
+                "launch.start",
+                json!({ "game_id": "game1", "runtime_executable": runtime.to_string_lossy(), "extra_args": ["bad\narg"] })
+            )),
+            "INVALID_PARAMS"
+        );
+        assert_eq!(
+            err_code(call(
+                &mut state,
+                "launch.start",
+                json!({ "game_id": "game1", "runtime_executable": runtime.to_string_lossy(), "timeout_secs": 0 })
+            )),
+            "INVALID_PARAMS"
+        );
+
+        // Start a long-running mock runtime and cancel it.
+        let res = ok(call(
+            &mut state,
+            "launch.start",
+            json!({ "game_id": "game1", "runtime_executable": runtime.to_string_lossy() }),
+        ));
+        let id = res["launch"]["id"].as_str().unwrap().to_string();
+        std::thread::sleep(Duration::from_millis(200));
+        let stop = ok(call(&mut state, "launch.stop", json!({ "id": id })));
+        assert_eq!(stop["stop_requested"], true);
+        let mut final_status = String::new();
+        for _ in 0..100 {
+            let st = ok(call(&mut state, "launch.status", json!({ "id": id })));
+            let status = st["launch"]["status"].as_str().unwrap().to_string();
+            if status != "running" {
+                final_status = status;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(final_status, "cancelled");
+        assert_eq!(
+            err_code(call(&mut state, "launch.status", json!({ "id": "missing" }))),
+            "NOT_FOUND"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn frame_log_analysis_returns_suggested_result_and_audit() {
+        let mut state = new_state();
+        let mut csv = String::from("frame_time_ms,timestamp_ms\n");
+        let mut t = 0.0;
+        for i in 0..120 {
+            let ft = if i % 40 == 0 { 40.0 } else { 10.0 };
+            csv.push_str(&format!("{ft},{t}\n"));
+            t += ft;
+        }
+        let res = ok(call(
+            &mut state,
+            "benchmark.analyze_frame_log",
+            json!({ "content": csv, "source_name": "capture.csv" }),
+        ));
+        assert_eq!(res["analysis"]["format"], "nova_csv");
+        assert_eq!(res["analysis"]["frame_count"], 120);
+        assert_eq!(res["analysis"]["stutters_detected"], 3);
+        let suggested = &res["suggested_result"];
+        assert!(suggested["fps_average"].as_f64().unwrap() > 0.0);
+        assert_eq!(suggested["completed"], true);
+        assert_eq!(suggested["source"], "frame_log:nova_csv");
+        assert!(suggested["measurement_methodology"]
+            .as_str()
+            .unwrap()
+            .contains("NOVA did not capture"));
+
+        // Malformed / unknown format / missing content errors.
+        assert_eq!(
+            err_code(call(&mut state, "benchmark.analyze_frame_log", json!({}))),
+            "INVALID_PARAMS"
+        );
+        assert_eq!(
+            err_code(call(
+                &mut state,
+                "benchmark.analyze_frame_log",
+                json!({ "content": "frame_time_ms\n10\n" })
+            )),
+            "INVALID_FORMAT"
+        );
+        assert_eq!(
+            err_code(call(
+                &mut state,
+                "benchmark.analyze_frame_log",
+                json!({ "content": "frame_time_ms\n10\n".repeat(80), "format": "nope" })
+            )),
+            "INVALID_PARAMS"
+        );
+        let audits: i64 = state
+            .db
+            .query_row(
+                "SELECT COUNT(*) FROM audit_log WHERE action='benchmark.analyze_frame_log'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(audits, 1);
     }
 }

@@ -2,9 +2,13 @@
 
 **Intelligent Adaptive Gaming & Compatibility Platform for macOS**
 
+[Guía de instalación y uso en español](docs/GUIA_DE_USO.md) · [Licencia MIT](LICENSE)
+
+Author: JuanCanul
+
 NOVA PLAY is a local-first, evidence-driven platform to analyze Windows games, understand Mac hardware, detect compatibility runtimes, generate technical compatibility diagnostics, classify failures and shader issues with rule-based intelligence, compare measured benchmark configurations (AutoLab), record reversible rule-based optimization proposals (Performance Autopilot), produce local evidence-bound explanations that cite their sources, and exchange sealed compatibility passports and optional signed community profiles by file (Compatibility Network).
 
-> Status: early alpha (vertical slice + AutoLab + Performance Autopilot core + Intelligence Layer + Compatibility Network). It does **not** promise universal compatibility, does **not** launch games yet, does **not** include a cloud/remote AI provider (an optional free local LLM can be enabled against a loopback model server you run), and does **not** fabricate benchmarks, diagnoses, or performance deltas.
+> Status: early alpha (vertical slice + AutoLab + Performance Autopilot core + Intelligence Layer + Compatibility Network). It does **not** promise universal compatibility, supports controlled launches with a user-installed runtime, does **not** include a cloud/remote AI provider (an optional free local LLM can be enabled against a loopback model server you run), and does **not** fabricate benchmarks, diagnoses, or performance deltas.
 
 ## What it does today
 
@@ -22,8 +26,8 @@ NOVA PLAY is a local-first, evidence-driven platform to analyze Windows games, u
 
 ## What it does NOT do (yet)
 
-- Launch games or install runtimes.
-- Measure FPS/frame time itself: benchmark results must be imported as measured JSON (from a real measurement source); payloads without measured data are rejected.
+- Install runtimes or capture GPU frames in-app. Controlled launches require a user-installed runtime.
+- Capture FPS/frame time itself: import measured JSON or frame-time CSV logs from an external measurement source.
 - Fabricate benchmark numbers or optimization improvements: missing baselines produce `null` deltas.
 - Apply changes to macOS, game files, or runtime settings: Autopilot records proposals/records only; shader candidate mitigations are suggestions only.
 - Run an LLM or contact a remote/cloud AI provider: only the deterministic `local-evidence` provider is active by default. The optional `local-llm` provider talks exclusively to a model server you run on this Mac at a loopback address (`127.0.0.1` / `localhost` / `::1` over `http://`); non-loopback endpoints are refused, and `validate_explanation` rejects any network-using output.
@@ -35,6 +39,7 @@ NOVA PLAY is a local-first, evidence-driven platform to analyze Windows games, u
 
 See `docs/architecture/ARCHITECTURE.md` for the full architecture and `docs/architecture/DATA_MODEL.md` for entities and SQLite tables.
 
+- `crates/nova-benchmark` — frame-time CSV analysis
 - `crates/nova-core` — Rust core binary + IPC handlers + SQLite persistence
 - `crates/nova-hardware`, `nova-game-dna`, `nova-game-intelligence`, `nova-runtime`, `nova-compatibility`, `nova-security`, `nova-ipc`
 - `crates/nova-performance`, `nova-autolab`, `nova-adaptive` — Phase 4/5 models, aggregation, experiments, autopilot
@@ -167,3 +172,7 @@ Schema and trust model are documented in `docs/architecture/DATA_MODEL.md`, `doc
 ## Principles
 
 Local-first. Privacy-first. Evidence-driven. Hardware-aware. Reversible. Secure-by-design. Observable. Reproducible.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
