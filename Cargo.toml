@@ -15,6 +15,7 @@ members = [
   "crates/nova-failure-intelligence",
   "crates/nova-shader-intelligence",
   "crates/nova-ai",
+  "crates/nova-network",
 ]
 
 [workspace.package]

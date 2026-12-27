@@ -331,7 +331,118 @@ Eight catalog entries: `shader-compile-dx11`, `shader-compile-dx12`, `shader-cac
   "generated_at": "ISO-8601"
 }
 ```
-Request validation: 1–64 evidence items, unique non-empty IDs, non-empty source and text, text ≤ 2000 chars. Output validation: ≥1 claim, every claim cites ≥1 existing evidence ID, all cited IDs exist, `uses_network` must be false in this phase. The local provider composes claims strictly from evidence (ordered blocker → warning → measurement → classification → shader → fact) and is deterministic in wording for identical evidence.
+Request validation: 1–64 evidence items, unique non-empty IDs, non-empty source and text, text ≤ 2000 chars. Output validation: ≥1 claim, every claim cites ≥1 existing evidence ID, all cited IDs exist, `uses_network` must be false. The local provider composes claims strictly from evidence (ordered blocker → warning → measurement → classification → shader → fact) and is deterministic in wording for identical evidence.
+
+The optional `local-llm` provider (same output shape, `provider_id: "local-llm"`, `provider_kind: "local"`, `uses_network: false`) sends only the request's evidence items and constraints to a **loopback-only** Ollama/OpenAI-compatible server (`NOVA_LLM_MODEL` required; `NOVA_LLM_API=ollama|openai`, `NOVA_LLM_BASE_URL`, `NOVA_LLM_TIMEOUT_SECS` 5–300 default 60, optional `NOVA_LLM_API_KEY`). It expects strict JSON (`summary`, `claims[{text, evidence_refs, confidence}]`, optional `limitations`), rejects outputs citing unknown evidence (`POLICY_VIOLATION`), clamps lengths, and appends limitations stating that a local loopback model produced the explanation and may be wrong. Provider availability/description is exposed by `intelligence.providers` (`available: false` when unset or misconfigured).
+
+## Phase 7 entities (Compatibility Network)
+
+### CompatibilityPassport (exchange document, sealed with SHA-256 integrity)
+Distinct from the stored diagnostic report (`CompatibilityPassport / DiagnosticReport` above): this is the portable JSON file built from a stored report, game, Game DNA and host snapshot.
+```json
+{
+  "schema_version": "1.0",
+  "kind": "nova.compatibility_passport",
+  "id": "uuid",
+  "created_at": "ISO-8601",
+  "provenance": {
+    "origin": "local_export",
+    "created_by": "NOVA PLAY",
+    "note": "Static compatibility diagnostic exported locally. Not an execution test; the host section describes the machine that produced the report, not necessarily your Mac."
+  },
+  "game": {
+    "name": "Game.exe",
+    "fingerprint_sha256": "<64 hex>",
+    "size_bytes": 1234,
+    "arch": "x86_64",
+    "engine": "Unity",
+    "engine_confidence": "high",
+    "graphics_apis": ["Direct3D 11"]
+  },
+  "host": {
+    "model_name": "Mac16,1",
+    "cpu_arch": "arm64",
+    "gpu_name": "Apple M4",
+    "macos_version": "26.3",
+    "memory_gb": 16
+  },
+  "diagnostic": {
+    "source_report_id": "report-uuid",
+    "generated_at": "ISO-8601",
+    "status": "Experimental",
+    "verdict": "Potentially runnable... Execution was not tested.",
+    "confidence": "low",
+    "recommended_runtime": {"value": "Wine", "reason": "...", "confidence": "low"},
+    "recommended_graphics_backend": {"value": "DXVK", "reason": "...", "confidence": "low"},
+    "recommended_profile": "Balanced",
+    "blockers": [],
+    "warnings": ["No execution test performed."],
+    "evidence": ["Binary: PE32+ x86_64"],
+    "execution_tested": false
+  },
+  "integrity": { "algorithm": "sha256", "digest": "<64 hex>" }
+}
+```
+- `integrity.digest` = SHA-256 (lowercase hex) of canonical JSON (object keys recursively sorted, no whitespace, arrays in order) of the entire passport with `integrity.digest` set to `""`. Any field edit, added unknown field, or key-value change alters the digest; invalid → `INTEGRITY_MISMATCH` with `expected_digest`/`computed_digest` details. Missing/wrong algorithm or malformed digest → `INVALID_FORMAT`.
+- Limits: `id` ≤100, `created_at` ≤60, short strings ≤500, text ≤4000, `blockers`/`warnings` ≤100, `evidence` ≤200, `graphics_apis` ≤50. Export clamps stored report fields into these limits; an empty game name or missing valid 64-hex fingerprint → `INVALID_STATE`.
+- `host` fields are optional; `network.export_passport` with `include_host: false` exports an empty host section. Missing host snapshot yields empty fields.
+- Exchange only: `network.import_passport` caches the verified document with `origin: "import"`; import verification notes explicitly say `signed: false` and that a passport is not signed and the diagnostic is the exporter's stored report, not a new evaluation of the importer's Mac.
+
+### CommunityProfile (optional, user-submitted, optionally Ed25519-signed)
+```json
+{
+  "schema_version": "1.0",
+  "kind": "nova.community_profile",
+  "id": "profile-id",
+  "created_at": "ISO-8601",
+  "game": { "name": "Game.exe", "fingerprint_sha256": "<64 hex>" },
+  "author": "tester",
+  "outcome": "Works | Partial | Broken | Unknown",
+  "runtime": "Wine 9.0 (community)",
+  "graphics_backend": "dxvk",
+  "macos_version": "26.3",
+  "hardware": "Apple M2, 16 GB",
+  "execution_tested": true,
+  "confidence": "low | medium | high",
+  "notes": "...",
+  "evidence": ["..."],
+  "signature": {
+    "algorithm": "ed25519",
+    "key_id": "<first 16 hex of SHA-256(public_key)>",
+    "public_key_hex": "<64 hex / 32 bytes>",
+    "signature_hex": "<128 hex / 64 bytes>",
+    "signed_at": "ISO-8601"
+  }
+}
+```
+- `signature` may be `null`/omitted (unsigned). Signed bytes = canonical JSON of the profile **without** the `signature` key. Ed25519 verification uses `verify_strict`; `key_id` must equal the derived fingerprint of `public_key_hex`. Any mismatch, bad algorithm, bad key, bad hex, or content edited after signing → `INVALID_SIGNATURE` (rejected, never cached). `validate_profile` enforces kind/schema/limits/outcome/confidence → failures are `INVALID_FORMAT`.
+- Limits: `id` ≤100, `created_at` ≤60, `author` ≤200, `game.name` ≤500, `runtime` ≤2000, `graphics_backend` ≤200, `macos_version` ≤200, `hardware` ≤500, `notes` ≤8000, `evidence` ≤50 items × ≤4000 chars.
+- Trust levels (`ProfileTrust`): `signature_status` is `unsigned` or `valid`; `trust_level` is `unverified` (unsigned), `signature_verified` (valid signature from a key not in the local trusted list), or `trusted_key` (valid signature from a key in `trusted_keys`). Notes always state it is a self-reported community profile, not a verified result for your Mac; extra notes flag `execution_tested=false`, empty evidence, an untrusted key, and that a trusted key authenticates the signer, not the truth of the claims.
+- Re-importing the same profile id + identical canonical hash is idempotent (`already_cached: true`, original `imported_at` kept). Same id with different valid content replaces the cached row and is reported (`replaced_different_content: true`) with a note.
+
+### TrustedKeyRecord
+```json
+{
+  "key_id": "<16 hex>",
+  "public_key_hex": "<64 hex normalized lowercase>",
+  "label": "NOVA community key",
+  "added_at": "ISO-8601"
+}
+```
+`network.add_trusted_key` validates the Ed25519 public key (`INVALID_KEY` otherwise; uppercase/whitespace normalized), stores it, and re-evaluates all cached profiles (`profiles_updated`). Adding an existing key is idempotent (`already_present: true`, keeps existing label if no new label given). `network.remove_trusted_key` removes it (`NOT_FOUND` if absent) and re-evaluates cached profiles, downgrading `trusted_key` → `signature_verified`. Private keys are never stored or accepted by `nova-core`; signing is done out-of-band by `nova-network-sign`.
+
+### Network IPC request/response notes
+- `network.export_passport {report_id, include_host?=true}` → `{passport, digest, suggested_filename, origin: "export", notes}`; writes cache row `origin=export` and audit `network.export_passport`.
+- `network.import_passport {passport}` → `{passport, digest, cached, already_cached, replaced_different_content, verification: {integrity: "verified", algorithm: "sha256", signed: false, notes}}`; writes cache row `origin=import` and audit `network.import_passport` (only after verification succeeds).
+- `network.list_passports {}` → `{passports: [{id, created_at, cached_at, origin, game_fingerprint, game_name, report_id, digest, passport}], count}` (most recently cached first, limit 100).
+- `network.delete_passport {id}` → `{deleted: true, id}`; missing → `NOT_FOUND`.
+- `network.import_profile {profile}` → `{profile, trust, cached, already_cached, replaced_different_content, profile_hash}` (profile hash = SHA-256 of canonical profile JSON including signature if present).
+- `network.list_profiles {game_fingerprint?}` → `{profiles: [{id, imported_at, game_fingerprint, game_name, outcome, execution_tested, signature_status, trust_level, key_id, profile_hash, trust, profile}], count}` (limit 200; optional 64-hex filter, case-insensitive, invalid → `INVALID_PARAMS`).
+- `network.delete_profile {id}` → `{deleted: true, id}`; missing → `NOT_FOUND`.
+- `network.trusted_keys {}` → `{keys: [TrustedKeyRecord], count}`.
+- `network.add_trusted_key {public_key_hex, label?}` → `{key, already_present, profiles_updated}`.
+- `network.remove_trusted_key {key_id}` → `{removed: true, key_id, profiles_updated}`.
+- All mutating calls write `audit_log` rows with action `network.*` and bounded details (ids/digests/hashes, never private keys).
 
 ## SQLite schema (current)
 
@@ -357,4 +468,9 @@ Phase 6 tables (migration version 3):
 - `shader_diagnoses(id TEXT PK, created_at TEXT, engine TEXT, graphics_api TEXT, backend TEXT, match_count INTEGER, payload_json TEXT)` — `intelligence.diagnose_shader` history.
 - `explanations(id TEXT PK, created_at TEXT, provider_id TEXT, subject TEXT, payload_json TEXT)` — `intelligence.explain` history.
 
-Migration `INSERT OR IGNORE` statements make re-running schema init idempotent. Every mutating operation in all flows writes to `audit_log` with actor `nova-core`.
+Phase 7 tables (migration version 4):
+- `passports(id TEXT PK, created_at TEXT, cached_at TEXT, origin TEXT, game_fingerprint TEXT, game_name TEXT, report_id TEXT, digest TEXT, payload_json TEXT)` — local Compatibility Passport cache; `origin` is `export` or `import`.
+- `community_profiles(id TEXT PK, imported_at TEXT, game_fingerprint TEXT, game_name TEXT, outcome TEXT, execution_tested INTEGER, signature_status TEXT, trust_level TEXT, key_id TEXT, profile_hash TEXT, trust_json TEXT, payload_json TEXT)` — local cached community profiles with current trust evaluation.
+- `trusted_keys(key_id TEXT PK, public_key_hex TEXT, label TEXT, added_at TEXT)` — user-local trusted Ed25519 public keys.
+
+Migration `INSERT OR IGNORE` statements make re-running schema init idempotent. Every mutating operation in all flows writes to `audit_log` with actor `nova-core` (Phase 7 actions: `network.export_passport`, `network.import_passport`, `network.delete_passport`, `network.import_profile`, `network.delete_profile`, `network.add_trusted_key`, `network.remove_trusted_key`).

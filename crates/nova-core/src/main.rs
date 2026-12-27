@@ -8,13 +8,19 @@ use nova_ai::{
 use nova_autolab::{
     Experiment, ExperimentConfiguration, ExperimentEngine, ExperimentStatus,
 };
-use nova_compatibility::generate as generate_report;
+use nova_compatibility::{generate as generate_report, CompatibilityReport, Recommendation};
 use nova_failure_intelligence::{
     classify as classify_failure, rule_catalog as failure_rule_catalog, FailureInput,
 };
 use nova_game_intelligence::scan_folder;
 use nova_hardware::collect as collect_hardware;
 use nova_ipc::{parse_request, Response, PROTOCOL_VERSION};
+use nova_network::{
+    build_passport, canonical_json_bytes, evaluate_profile_trust, parse_passport, sha256_hex,
+    validate_profile, validate_public_key_hex, CommunityProfile, NetworkError, PassportDiagnostic,
+    PassportDraft, PassportGame, PassportHost, PassportRecommendation, ProfileTrust,
+    TrustedKeyRecord, MAX_LIST_ITEMS, MAX_SHORT_CHARS, MAX_TEXT_CHARS,
+};
 use nova_performance::BenchmarkResult;
 use nova_runtime::{discover as discover_runtimes, probe_backends};
 use nova_shader_intelligence::{
@@ -121,8 +127,12 @@ fn init_db(db: &Connection) -> rusqlite::Result<()> {
          CREATE TABLE IF NOT EXISTS failure_classifications (id TEXT PRIMARY KEY, created_at TEXT NOT NULL, primary_category TEXT NOT NULL, confidence TEXT NOT NULL, game_id TEXT, report_id TEXT, payload_json TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS shader_diagnoses (id TEXT PRIMARY KEY, created_at TEXT NOT NULL, engine TEXT, graphics_api TEXT, backend TEXT, match_count INTEGER NOT NULL, payload_json TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS explanations (id TEXT PRIMARY KEY, created_at TEXT NOT NULL, provider_id TEXT NOT NULL, subject TEXT, payload_json TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS passports (id TEXT PRIMARY KEY, created_at TEXT NOT NULL, cached_at TEXT NOT NULL, origin TEXT NOT NULL, game_fingerprint TEXT NOT NULL, game_name TEXT NOT NULL, report_id TEXT, digest TEXT NOT NULL, payload_json TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS community_profiles (id TEXT PRIMARY KEY, imported_at TEXT NOT NULL, game_fingerprint TEXT NOT NULL, game_name TEXT NOT NULL, outcome TEXT NOT NULL, execution_tested INTEGER NOT NULL, signature_status TEXT NOT NULL, trust_level TEXT NOT NULL, key_id TEXT, profile_hash TEXT NOT NULL, trust_json TEXT NOT NULL, payload_json TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS trusted_keys (key_id TEXT PRIMARY KEY, public_key_hex TEXT NOT NULL, label TEXT, added_at TEXT NOT NULL);
          INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (2, datetime('now'));
          INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (3, datetime('now'));
+         INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (4, datetime('now'));
         ",
     )?;
     Ok(())
@@ -223,6 +233,19 @@ fn handle_request(state: &mut AppState, req: &nova_ipc::Request) -> Response {
         }
         "intelligence.explain" => handle_intelligence_explain(&mut state.db, &req.params),
         "intelligence.list_explanations" => handle_intelligence_list_explanations(&state.db),
+        // Compatibility Network (Phase 7)
+        "network.export_passport" => handle_network_export_passport(&mut state.db, &req.params),
+        "network.import_passport" => handle_network_import_passport(&mut state.db, &req.params),
+        "network.list_passports" => handle_network_list_passports(&state.db),
+        "network.delete_passport" => handle_network_delete_passport(&mut state.db, &req.params),
+        "network.import_profile" => handle_network_import_profile(&mut state.db, &req.params),
+        "network.list_profiles" => handle_network_list_profiles(&state.db, &req.params),
+        "network.delete_profile" => handle_network_delete_profile(&mut state.db, &req.params),
+        "network.trusted_keys" => handle_network_trusted_keys(&state.db),
+        "network.add_trusted_key" => handle_network_add_trusted_key(&mut state.db, &req.params),
+        "network.remove_trusted_key" => {
+            handle_network_remove_trusted_key(&mut state.db, &req.params)
+        }
         _ => Err((
             "UNKNOWN_METHOD".to_string(),
             format!("Unknown method: {}", req.method),
@@ -1942,6 +1965,872 @@ fn handle_intelligence_list_explanations(db: &Connection) -> HandlerResult {
     Ok(json!({ "explanations": rows }))
 }
 
+// ----- Compatibility Network helpers + handlers (Phase 7) -----
+
+fn network_error(e: NetworkError) -> HandlerError {
+    match e {
+        NetworkError::InvalidFormat(msg) => ("INVALID_FORMAT".into(), msg, None),
+        NetworkError::IntegrityMismatch { expected, actual } => (
+            "INTEGRITY_MISMATCH".into(),
+            "Passport integrity digest does not match its content; the file was modified or corrupted".into(),
+            Some(json!({ "expected_digest": expected, "computed_digest": actual })),
+        ),
+        NetworkError::InvalidSignature(msg) => ("INVALID_SIGNATURE".into(), msg, None),
+        NetworkError::InvalidKey(msg) => ("INVALID_KEY".into(), msg, None),
+        NetworkError::InvalidInput(msg) => ("INVALID_PARAMS".into(), msg, None),
+    }
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        s.chars().take(max).collect()
+    }
+}
+
+fn clean_opt_text(v: Option<&str>, max: usize) -> Option<String> {
+    v.map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_chars(s, max))
+}
+
+fn clean_text_list(items: &[String], max_items: usize) -> Vec<String> {
+    items
+        .iter()
+        .filter_map(|s| clean_opt_text(Some(s.as_str()), MAX_TEXT_CHARS))
+        .take(max_items)
+        .collect()
+}
+
+fn is_fingerprint_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn str_field<'a>(v: &'a Value, pointer: &str) -> Option<&'a str> {
+    v.pointer(pointer)
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn load_game_row_by_id(db: &Connection, game_id: &str) -> Option<(String, String, u64, Value)> {
+    let mut stmt = db
+        .prepare("SELECT fingerprint_sha256, display_name, size_bytes, payload_json FROM games WHERE id = ?1 LIMIT 1")
+        .ok()?;
+    stmt.query_row(params![game_id], |r| {
+        Ok((
+            r.get::<_, Option<String>>(0)?.unwrap_or_default(),
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)?.max(0) as u64,
+            r.get::<_, String>(3)?,
+        ))
+    })
+    .ok()
+    .map(|(fp, name, size, payload)| {
+        (fp, name, size, serde_json::from_str(&payload).unwrap_or(Value::Null))
+    })
+}
+
+fn load_game_row_by_dna_id(
+    db: &Connection,
+    dna_id: &str,
+) -> Option<(String, String, String, u64, Value)> {
+    let mut stmt = db
+        .prepare("SELECT g.id, g.fingerprint_sha256, g.display_name, g.size_bytes, g.payload_json FROM game_dna d JOIN games g ON g.id = d.game_id WHERE d.id = ?1 LIMIT 1")
+        .ok()?;
+    stmt.query_row(params![dna_id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+            r.get::<_, String>(2)?,
+            r.get::<_, i64>(3)?.max(0) as u64,
+            r.get::<_, String>(4)?,
+        ))
+    })
+    .ok()
+    .map(|(id, fp, name, size, payload)| {
+        (
+            id,
+            fp,
+            name,
+            size,
+            serde_json::from_str(&payload).unwrap_or(Value::Null),
+        )
+    })
+}
+
+fn load_game_row_by_path(
+    db: &Connection,
+    path: &str,
+) -> Option<(String, String, String, u64, Value)> {
+    let mut stmt = db
+        .prepare("SELECT id, fingerprint_sha256, display_name, size_bytes, payload_json FROM games WHERE path = ?1 ORDER BY last_seen_at DESC LIMIT 1")
+        .ok()?;
+    stmt.query_row(params![path], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+            r.get::<_, String>(2)?,
+            r.get::<_, i64>(3)?.max(0) as u64,
+            r.get::<_, String>(4)?,
+        ))
+    })
+    .ok()
+    .map(|(id, fp, name, size, payload)| {
+        (
+            id,
+            fp,
+            name,
+            size,
+            serde_json::from_str(&payload).unwrap_or(Value::Null),
+        )
+    })
+}
+
+fn load_dna_payload_by_id(db: &Connection, dna_id: &str) -> Option<Value> {
+    if dna_id.trim().is_empty() {
+        return None;
+    }
+    let mut stmt = db
+        .prepare("SELECT payload_json FROM game_dna WHERE id = ?1 LIMIT 1")
+        .ok()?;
+    let payload: String = stmt.query_row(params![dna_id], |r| r.get(0)).ok()?;
+    serde_json::from_str(&payload).ok()
+}
+
+fn load_dna_payload_for_game(db: &Connection, game_id: &str) -> Option<Value> {
+    let mut stmt = db
+        .prepare("SELECT payload_json FROM game_dna WHERE game_id = ?1 ORDER BY analyzed_at DESC LIMIT 1")
+        .ok()?;
+    let payload: String = stmt.query_row(params![game_id], |r| r.get(0)).ok()?;
+    serde_json::from_str(&payload).ok()
+}
+
+fn load_hardware_value(db: &Connection, snapshot_id: &str) -> Option<Value> {
+    if !snapshot_id.trim().is_empty() {
+        if let Ok(mut stmt) =
+            db.prepare("SELECT payload_json FROM hardware_snapshots WHERE id = ?1 LIMIT 1")
+        {
+            if let Ok(payload) = stmt.query_row(params![snapshot_id], |r| r.get::<_, String>(0)) {
+                if let Ok(v) = serde_json::from_str(&payload) {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    let mut stmt = db
+        .prepare("SELECT payload_json FROM hardware_snapshots ORDER BY captured_at DESC LIMIT 1")
+        .ok()?;
+    let payload: String = stmt.query_row([], |r| r.get(0)).ok()?;
+    serde_json::from_str(&payload).ok()
+}
+
+fn passport_recommendation(r: Option<&Recommendation>) -> Option<PassportRecommendation> {
+    r.map(|r| PassportRecommendation {
+        value: truncate_chars(r.value.trim(), MAX_SHORT_CHARS),
+        reason: truncate_chars(r.reason.trim(), MAX_TEXT_CHARS),
+        confidence: truncate_chars(r.confidence.trim(), 60),
+    })
+}
+
+fn handle_network_export_passport(db: &mut Connection, params_val: &Value) -> HandlerResult {
+    let report_id = opt_clean_str(params_val, "report_id")
+        .ok_or_else(|| invalid_params("Missing 'report_id'"))?;
+    let include_host = params_val
+        .get("include_host")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let report_value = load_report_value(db, &report_id)?;
+    let report: CompatibilityReport = serde_json::from_value(report_value)
+        .map_err(|e| ("INVALID_STATE".into(), format!("report cannot be exported: {e}"), None))?;
+    let report_game_id: Option<String> = db
+        .query_row(
+            "SELECT game_id FROM reports WHERE id = ?1",
+            params![report_id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .map_err(db_error)?
+        .flatten();
+    let stored_report_id = if report.id.trim().is_empty() {
+        report_id.clone()
+    } else {
+        report.id.clone()
+    };
+
+    // Resolve linked game + DNA (best effort; the fingerprint is mandatory).
+    let mut game = None;
+    if let Some(ref gid) = report_game_id {
+        if let Some(row) = load_game_row_by_id(db, gid) {
+            game = Some((gid.clone(), row.0, row.1, row.2, row.3));
+        }
+    }
+    if game.is_none() && !report.game_dna_id.trim().is_empty() {
+        game = load_game_row_by_dna_id(db, &report.game_dna_id);
+    }
+    if game.is_none() && !report.game_path.trim().is_empty() {
+        game = load_game_row_by_path(db, &report.game_path);
+    }
+
+    let mut dna = load_dna_payload_by_id(db, &report.game_dna_id);
+    if dna.is_none() {
+        if let Some(ref g) = game {
+            dna = load_dna_payload_for_game(db, &g.0);
+            if dna.is_none() {
+                dna = g.4.get("dna").filter(|v| v.is_object()).cloned();
+            }
+        }
+    }
+
+    let fingerprint = game
+        .as_ref()
+        .map(|g| g.1.trim().to_string())
+        .filter(|f| is_fingerprint_hex(f))
+        .or_else(|| {
+            dna.as_ref()
+                .and_then(|d| str_field(d, "/executable/sha256"))
+                .map(|s| s.to_string())
+                .filter(|f| is_fingerprint_hex(f))
+        })
+        .map(|f| f.to_ascii_lowercase())
+        .ok_or_else(|| {
+            (
+                "INVALID_STATE".into(),
+                "Cannot export a passport: this report has no linked game fingerprint (and no DNA executable hash). Scan the game folder and generate the diagnostic from the library so the report is linked to the game.".into(),
+                None,
+            )
+        })?;
+
+    let game_name = game
+        .as_ref()
+        .and_then(|g| clean_opt_text(Some(g.2.as_str()), MAX_SHORT_CHARS))
+        .or_else(|| {
+            dna.as_ref()
+                .and_then(|d| clean_opt_text(str_field(d, "/executable/file_name"), MAX_SHORT_CHARS))
+        })
+        .or_else(|| clean_opt_text(Some(report.game_name.as_str()), MAX_SHORT_CHARS))
+        .unwrap_or_default();
+    if game_name.is_empty() {
+        return Err((
+            "INVALID_STATE".into(),
+            "Cannot export a passport: the game name is missing".into(),
+            None,
+        ));
+    }
+    let size_bytes = game
+        .as_ref()
+        .map(|g| g.3)
+        .filter(|n| *n > 0)
+        .or_else(|| {
+            dna.as_ref()
+                .and_then(|d| d.pointer("/executable/size_bytes"))
+                .and_then(|v| v.as_u64())
+        });
+    let graphics_apis: Vec<String> = dna
+        .as_ref()
+        .and_then(|d| d.get("graphics_apis"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let api = item.get("api").and_then(|v| v.as_str())?.trim();
+                    if api.is_empty() {
+                        return None;
+                    }
+                    let version = item
+                        .get("version")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .unwrap_or("");
+                    let label = if version.is_empty() {
+                        api.to_string()
+                    } else {
+                        format!("{api} {version}")
+                    };
+                    Some(truncate_chars(&label, MAX_SHORT_CHARS))
+                })
+                .take(50)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let host = if include_host {
+        match load_hardware_value(db, &report.hardware_snapshot_id) {
+            Some(h) => PassportHost {
+                model_name: clean_opt_text(
+                    str_field(&h, "/model_name").or_else(|| str_field(&h, "/model_identifier")),
+                    MAX_SHORT_CHARS,
+                ),
+                cpu_arch: clean_opt_text(str_field(&h, "/cpu/arch"), MAX_SHORT_CHARS),
+                gpu_name: clean_opt_text(str_field(&h, "/gpu/name"), MAX_SHORT_CHARS),
+                macos_version: clean_opt_text(str_field(&h, "/os/version"), MAX_SHORT_CHARS),
+                memory_gb: h
+                    .pointer("/memory/total_bytes")
+                    .and_then(|v| v.as_u64())
+                    .map(|bytes| bytes / (1024 * 1024 * 1024)),
+            },
+            None => PassportHost::default(),
+        }
+    } else {
+        PassportHost::default()
+    };
+
+    let draft = PassportDraft {
+        game: PassportGame {
+            name: game_name,
+            fingerprint_sha256: fingerprint,
+            size_bytes,
+            arch: clean_opt_text(
+                dna.as_ref().and_then(|d| str_field(d, "/binary/arch")),
+                MAX_SHORT_CHARS,
+            ),
+            engine: clean_opt_text(
+                dna.as_ref().and_then(|d| str_field(d, "/engine/name")),
+                MAX_SHORT_CHARS,
+            ),
+            engine_confidence: clean_opt_text(
+                dna.as_ref().and_then(|d| str_field(d, "/engine/confidence")),
+                60,
+            ),
+            graphics_apis,
+        },
+        host,
+        diagnostic: PassportDiagnostic {
+            source_report_id: clean_opt_text(Some(stored_report_id.as_str()), 100)
+                .unwrap_or_default(),
+            generated_at: clean_opt_text(Some(report.created_at.as_str()), 60)
+                .unwrap_or_else(|| Utc::now().to_rfc3339()),
+            status: clean_opt_text(Some(report.status.as_str()), 200)
+                .unwrap_or_else(|| "Unknown".to_string()),
+            verdict: clean_opt_text(Some(report.verdict.as_str()), MAX_TEXT_CHARS)
+                .unwrap_or_default(),
+            confidence: clean_opt_text(Some(report.confidence.as_str()), 60)
+                .unwrap_or_else(|| "low".to_string()),
+            recommended_runtime: passport_recommendation(report.recommended_runtime.as_ref()),
+            recommended_graphics_backend: passport_recommendation(
+                report.recommended_graphics_backend.as_ref(),
+            ),
+            recommended_profile: clean_opt_text(Some(report.recommended_profile.as_str()), 200)
+                .unwrap_or_default(),
+            blockers: clean_text_list(&report.blockers, MAX_LIST_ITEMS),
+            warnings: clean_text_list(&report.warnings, MAX_LIST_ITEMS),
+            evidence: clean_text_list(&report.evidence, MAX_LIST_ITEMS * 2),
+            execution_tested: report.execution_tested,
+        },
+    };
+
+    let passport = build_passport(draft).map_err(|e| {
+        (
+            "INVALID_STATE".into(),
+            format!("cannot seal passport from stored report: {e}"),
+            None,
+        )
+    })?;
+    let digest = passport.integrity.digest.clone();
+    let payload = serde_json::to_string(&passport).map_err(|e| db_error(e.to_string()))?;
+    let cached_at = Utc::now().to_rfc3339();
+    db.execute(
+        "INSERT OR REPLACE INTO passports (id, created_at, cached_at, origin, game_fingerprint, game_name, report_id, digest, payload_json) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        params![
+            passport.id,
+            passport.created_at,
+            cached_at,
+            "export",
+            passport.game.fingerprint_sha256,
+            passport.game.name,
+            stored_report_id,
+            digest,
+            payload
+        ],
+    )
+    .map_err(db_error)?;
+    audit(
+        db,
+        "network.export_passport",
+        Some(&passport.id),
+        json!({
+            "report_id": stored_report_id,
+            "digest": digest,
+            "game_fingerprint": passport.game.fingerprint_sha256,
+            "include_host": include_host
+        }),
+    );
+
+    Ok(json!({
+        "passport": serde_json::to_value(&passport).map_err(|e| db_error(e.to_string()))?,
+        "digest": digest,
+        "suggested_filename": format!("nova-play-passport-{}.json", passport.id),
+        "origin": "export",
+        "notes": [
+            "Passport sealed with a canonical SHA-256 digest: this detects accidental or casual edits, it is not a signature.",
+            "The diagnostic section reflects the stored compatibility report; it is not an execution test and not a new evaluation of your Mac."
+        ]
+    }))
+}
+
+fn handle_network_import_passport(db: &mut Connection, params_val: &Value) -> HandlerResult {
+    let value = params_val
+        .get("passport")
+        .filter(|v| v.is_object())
+        .ok_or_else(|| invalid_params("Missing 'passport' object"))?;
+    let (passport, digest) = parse_passport(value).map_err(network_error)?;
+    let existing_digest: Option<String> = db
+        .query_row(
+            "SELECT digest FROM passports WHERE id = ?1",
+            params![passport.id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(db_error)?;
+    let already_cached = existing_digest.as_deref() == Some(digest.as_str());
+    let replaced_different_content = matches!(&existing_digest, Some(d) if d != &digest);
+    let cached_at = Utc::now().to_rfc3339();
+    if !already_cached {
+        let payload = serde_json::to_string(&passport).map_err(|e| db_error(e.to_string()))?;
+        db.execute(
+            "INSERT OR REPLACE INTO passports (id, created_at, cached_at, origin, game_fingerprint, game_name, report_id, digest, payload_json) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![
+                passport.id,
+                passport.created_at,
+                cached_at,
+                "import",
+                passport.game.fingerprint_sha256.to_ascii_lowercase(),
+                passport.game.name,
+                clean_opt_text(Some(passport.diagnostic.source_report_id.as_str()), 100),
+                digest,
+                payload
+            ],
+        )
+        .map_err(db_error)?;
+    }
+    audit(
+        db,
+        "network.import_passport",
+        Some(&passport.id),
+        json!({
+            "digest": digest,
+            "game_fingerprint": passport.game.fingerprint_sha256,
+            "already_cached": already_cached,
+            "replaced_different_content": replaced_different_content
+        }),
+    );
+
+    Ok(json!({
+        "passport": serde_json::to_value(&passport).map_err(|e| db_error(e.to_string()))?,
+        "digest": digest,
+        "cached": true,
+        "already_cached": already_cached,
+        "replaced_different_content": replaced_different_content,
+        "verification": {
+            "integrity": "verified",
+            "algorithm": "sha256",
+            "signed": false,
+            "notes": [
+                "Digest verified: the passport content matches its embedded SHA-256 digest.",
+                "Passports are not signed: the digest detects accidental or casual edits but does not prove who created the file.",
+                "The diagnostic is the exporter's stored report, not a new evaluation of your Mac; the host section describes the exporter's machine."
+            ]
+        }
+    }))
+}
+
+fn handle_network_list_passports(db: &Connection) -> HandlerResult {
+    let mut stmt = db
+        .prepare("SELECT id, created_at, cached_at, origin, game_fingerprint, game_name, report_id, digest, payload_json FROM passports ORDER BY cached_at DESC, id ASC LIMIT 100")
+        .map_err(db_error)?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, String>(8)?,
+            ))
+        })
+        .map_err(db_error)?;
+    let mut out: Vec<Value> = Vec::new();
+    for row in rows {
+        let (id, created_at, cached_at, origin, game_fingerprint, game_name, report_id, digest, payload) =
+            row.map_err(db_error)?;
+        let passport: Value = serde_json::from_str(&payload).unwrap_or(Value::Null);
+        out.push(json!({
+            "id": id,
+            "created_at": created_at,
+            "cached_at": cached_at,
+            "origin": origin,
+            "game_fingerprint": game_fingerprint,
+            "game_name": game_name,
+            "report_id": report_id,
+            "digest": digest,
+            "passport": passport,
+        }));
+    }
+    let count = out.len();
+    Ok(json!({ "passports": out, "count": count }))
+}
+
+fn handle_network_delete_passport(db: &mut Connection, params_val: &Value) -> HandlerResult {
+    let id = opt_clean_str(params_val, "id")
+        .ok_or_else(|| invalid_params("Missing 'id'"))?;
+    let deleted = db
+        .execute("DELETE FROM passports WHERE id = ?1", params![id])
+        .map_err(db_error)?;
+    if deleted == 0 {
+        return Err(("NOT_FOUND".into(), "Passport not found in local cache".into(), None));
+    }
+    audit(db, "network.delete_passport", Some(&id), json!({}));
+    Ok(json!({ "deleted": true, "id": id }))
+}
+
+fn load_trusted_keys(db: &Connection) -> Result<Vec<TrustedKeyRecord>, HandlerError> {
+    let mut stmt = db
+        .prepare("SELECT key_id, public_key_hex, label, added_at FROM trusted_keys ORDER BY added_at ASC, key_id ASC")
+        .map_err(db_error)?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(TrustedKeyRecord {
+                key_id: r.get(0)?,
+                public_key_hex: r.get(1)?,
+                label: r.get(2)?,
+                added_at: r.get(3)?,
+            })
+        })
+        .map_err(db_error)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(db_error)?);
+    }
+    Ok(out)
+}
+
+fn trust_to_json(trust: &ProfileTrust) -> Value {
+    serde_json::to_value(trust).unwrap_or_else(|_| json!({}))
+}
+
+fn handle_network_import_profile(db: &mut Connection, params_val: &Value) -> HandlerResult {
+    let value = params_val
+        .get("profile")
+        .filter(|v| v.is_object())
+        .ok_or_else(|| invalid_params("Missing 'profile' object"))?;
+    let profile: CommunityProfile = serde_json::from_value(value.clone())
+        .map_err(|e| ("INVALID_FORMAT".into(), format!("malformed profile JSON: {e}"), None))?;
+    validate_profile(&profile).map_err(network_error)?;
+    let trusted_keys = load_trusted_keys(db)?;
+    let mut trust = evaluate_profile_trust(&profile, &trusted_keys).map_err(network_error)?;
+    let profile_value = serde_json::to_value(&profile).map_err(|e| db_error(e.to_string()))?;
+    let profile_hash = sha256_hex(&canonical_json_bytes(&profile_value));
+    let existing: Option<(String, String)> = db
+        .query_row(
+            "SELECT profile_hash, imported_at FROM community_profiles WHERE id = ?1",
+            params![profile.id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(db_error)?;
+    let already_cached = existing
+        .as_ref()
+        .map(|(hash, _)| hash == &profile_hash)
+        .unwrap_or(false);
+    let replaced_different_content = existing
+        .as_ref()
+        .map(|(hash, _)| hash != &profile_hash)
+        .unwrap_or(false);
+    if replaced_different_content {
+        trust.notes.push(
+            "Replaced a previously cached profile with the same id but different content; re-check the source and the signature."
+                .to_string(),
+        );
+    }
+    let imported_at = if already_cached {
+        existing.map(|(_, at)| at).unwrap_or_else(|| Utc::now().to_rfc3339())
+    } else {
+        Utc::now().to_rfc3339()
+    };
+    let payload = serde_json::to_string(&profile).map_err(|e| db_error(e.to_string()))?;
+    let trust_json = serde_json::to_string(&trust).map_err(|e| db_error(e.to_string()))?;
+    db.execute(
+        "INSERT OR REPLACE INTO community_profiles (id, imported_at, game_fingerprint, game_name, outcome, execution_tested, signature_status, trust_level, key_id, profile_hash, trust_json, payload_json) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+        params![
+            profile.id,
+            imported_at,
+            profile.game.fingerprint_sha256.to_ascii_lowercase(),
+            profile.game.name,
+            profile.outcome,
+            profile.execution_tested as i64,
+            trust.signature_status,
+            trust.trust_level,
+            trust.key_id,
+            profile_hash,
+            trust_json,
+            payload
+        ],
+    )
+    .map_err(db_error)?;
+    audit(
+        db,
+        "network.import_profile",
+        Some(&profile.id),
+        json!({
+            "trust_level": trust.trust_level,
+            "signature_status": trust.signature_status,
+            "key_id": trust.key_id,
+            "profile_hash": profile_hash,
+            "already_cached": already_cached,
+            "replaced_different_content": replaced_different_content
+        }),
+    );
+
+    Ok(json!({
+        "profile": profile_value,
+        "trust": trust_to_json(&trust),
+        "cached": true,
+        "already_cached": already_cached,
+        "replaced_different_content": replaced_different_content,
+        "profile_hash": profile_hash,
+    }))
+}
+
+struct CachedProfileRow {
+    id: String,
+    imported_at: String,
+    game_fingerprint: String,
+    game_name: String,
+    outcome: String,
+    execution_tested: i64,
+    signature_status: String,
+    trust_level: String,
+    key_id: Option<String>,
+    profile_hash: String,
+    trust_json: String,
+    payload_json: String,
+}
+
+fn cached_profile_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CachedProfileRow> {
+    Ok(CachedProfileRow {
+        id: row.get(0)?,
+        imported_at: row.get(1)?,
+        game_fingerprint: row.get(2)?,
+        game_name: row.get(3)?,
+        outcome: row.get(4)?,
+        execution_tested: row.get(5)?,
+        signature_status: row.get(6)?,
+        trust_level: row.get(7)?,
+        key_id: row.get(8)?,
+        profile_hash: row.get(9)?,
+        trust_json: row.get(10)?,
+        payload_json: row.get(11)?,
+    })
+}
+
+fn cached_profile_to_json(row: CachedProfileRow) -> Value {
+    let trust: Value = serde_json::from_str(&row.trust_json).unwrap_or_else(|_| json!({}));
+    let profile: Value = serde_json::from_str(&row.payload_json).unwrap_or(Value::Null);
+    json!({
+        "id": row.id,
+        "imported_at": row.imported_at,
+        "game_fingerprint": row.game_fingerprint,
+        "game_name": row.game_name,
+        "outcome": row.outcome,
+        "execution_tested": row.execution_tested != 0,
+        "signature_status": row.signature_status,
+        "trust_level": row.trust_level,
+        "key_id": row.key_id,
+        "profile_hash": row.profile_hash,
+        "trust": trust,
+        "profile": profile,
+    })
+}
+
+fn handle_network_list_profiles(db: &Connection, params_val: &Value) -> HandlerResult {
+    const COLUMNS: &str = "id, imported_at, game_fingerprint, game_name, outcome, execution_tested, signature_status, trust_level, key_id, profile_hash, trust_json, payload_json";
+    let filter = match opt_clean_str(params_val, "game_fingerprint") {
+        Some(fp) => {
+            let lc = fp.to_ascii_lowercase();
+            if !is_fingerprint_hex(&lc) {
+                return Err(invalid_params(
+                    "'game_fingerprint' must be 64 hexadecimal characters",
+                ));
+            }
+            Some(lc)
+        }
+        None => None,
+    };
+    let mut out: Vec<Value> = Vec::new();
+    if let Some(fp) = filter {
+        let sql = format!(
+            "SELECT {COLUMNS} FROM community_profiles WHERE lower(game_fingerprint) = ?1 ORDER BY imported_at DESC, id ASC LIMIT 200"
+        );
+        let mut stmt = db.prepare(&sql).map_err(db_error)?;
+        let rows = stmt.query_map(params![fp], cached_profile_from_row).map_err(db_error)?;
+        for row in rows {
+            out.push(cached_profile_to_json(row.map_err(db_error)?));
+        }
+    } else {
+        let sql = format!(
+            "SELECT {COLUMNS} FROM community_profiles ORDER BY imported_at DESC, id ASC LIMIT 200"
+        );
+        let mut stmt = db.prepare(&sql).map_err(db_error)?;
+        let rows = stmt.query_map([], cached_profile_from_row).map_err(db_error)?;
+        for row in rows {
+            out.push(cached_profile_to_json(row.map_err(db_error)?));
+        }
+    }
+    let count = out.len();
+    Ok(json!({ "profiles": out, "count": count }))
+}
+
+fn handle_network_delete_profile(db: &mut Connection, params_val: &Value) -> HandlerResult {
+    let id = opt_clean_str(params_val, "id")
+        .ok_or_else(|| invalid_params("Missing 'id'"))?;
+    let deleted = db
+        .execute("DELETE FROM community_profiles WHERE id = ?1", params![id])
+        .map_err(db_error)?;
+    if deleted == 0 {
+        return Err(("NOT_FOUND".into(), "Community profile not found in local cache".into(), None));
+    }
+    audit(db, "network.delete_profile", Some(&id), json!({}));
+    Ok(json!({ "deleted": true, "id": id }))
+}
+
+fn handle_network_trusted_keys(db: &Connection) -> HandlerResult {
+    let keys = load_trusted_keys(db)?;
+    let count = keys.len();
+    Ok(json!({ "keys": keys, "count": count }))
+}
+
+/// Re-evalúa a confianza dos perfís cacheada fronte á lista local de claves.
+/// Devolve cantos perfís cambiaron de nivel de confianza/clave.
+fn recompute_profile_trust(db: &Connection) -> Result<usize, HandlerError> {
+    let trusted_keys = load_trusted_keys(db)?;
+    let rows: Vec<(String, String, String, Option<String>)> = {
+        let mut stmt = db
+            .prepare("SELECT id, payload_json, trust_level, key_id FROM community_profiles")
+            .map_err(db_error)?;
+        let mapped = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ))
+            })
+            .map_err(db_error)?;
+        let mut v = Vec::new();
+        for row in mapped {
+            v.push(row.map_err(db_error)?);
+        }
+        v
+    };
+    let mut updated = 0usize;
+    for (id, payload, old_level, old_key_id) in rows {
+        let trust = match serde_json::from_str::<CommunityProfile>(&payload) {
+            Ok(profile) => evaluate_profile_trust(&profile, &trusted_keys).unwrap_or_else(|e| {
+                ProfileTrust {
+                    signature_status: "invalid".to_string(),
+                    trust_level: "unverified".to_string(),
+                    key_id: None,
+                    notes: vec![format!("Cached profile signature is not valid: {e}")],
+                }
+            }),
+            Err(e) => ProfileTrust {
+                signature_status: "invalid".to_string(),
+                trust_level: "unverified".to_string(),
+                key_id: None,
+                notes: vec![format!("Cached profile JSON is corrupt: {e}")],
+            },
+        };
+        if trust.trust_level != old_level || trust.key_id != old_key_id {
+            let trust_json = serde_json::to_string(&trust).map_err(|e| db_error(e.to_string()))?;
+            db.execute(
+                "UPDATE community_profiles SET signature_status = ?1, trust_level = ?2, key_id = ?3, trust_json = ?4 WHERE id = ?5",
+                params![trust.signature_status, trust.trust_level, trust.key_id, trust_json, id],
+            )
+            .map_err(db_error)?;
+            updated += 1;
+        }
+    }
+    Ok(updated)
+}
+
+fn handle_network_add_trusted_key(db: &mut Connection, params_val: &Value) -> HandlerResult {
+    let public_key_hex = opt_clean_str(params_val, "public_key_hex")
+        .ok_or_else(|| invalid_params("Missing 'public_key_hex'"))?;
+    let (_, key_id, normalized) =
+        validate_public_key_hex(&public_key_hex).map_err(network_error)?;
+    let label = opt_clean_str(params_val, "label").map(|l| truncate_chars(&l, 100));
+    let existing: Option<(String, Option<String>, String)> = db
+        .query_row(
+            "SELECT public_key_hex, label, added_at FROM trusted_keys WHERE key_id = ?1",
+            params![key_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(db_error)?;
+    let already_present = existing
+        .as_ref()
+        .map(|(pk, _, _)| pk.eq_ignore_ascii_case(&normalized))
+        .unwrap_or(false);
+    let (final_label, added_at) = match existing {
+        Some((pk, old_label, old_at)) if pk.eq_ignore_ascii_case(&normalized) => {
+            (label.or(old_label), old_at)
+        }
+        _ => (label, Utc::now().to_rfc3339()),
+    };
+    db.execute(
+        "INSERT OR REPLACE INTO trusted_keys (key_id, public_key_hex, label, added_at) VALUES (?1,?2,?3,?4)",
+        params![key_id, normalized, final_label, added_at],
+    )
+    .map_err(db_error)?;
+    let profiles_updated = recompute_profile_trust(db)?;
+    let record = TrustedKeyRecord {
+        key_id: key_id.clone(),
+        public_key_hex: normalized,
+        label: final_label,
+        added_at,
+    };
+    audit(
+        db,
+        "network.add_trusted_key",
+        Some(&key_id),
+        json!({ "already_present": already_present, "profiles_updated": profiles_updated }),
+    );
+    Ok(json!({
+        "key": record,
+        "already_present": already_present,
+        "profiles_updated": profiles_updated,
+    }))
+}
+
+fn handle_network_remove_trusted_key(db: &mut Connection, params_val: &Value) -> HandlerResult {
+    let key_id = opt_clean_str(params_val, "key_id")
+        .ok_or_else(|| invalid_params("Missing 'key_id'"))?;
+    let deleted = db
+        .execute("DELETE FROM trusted_keys WHERE key_id = ?1", params![key_id])
+        .map_err(db_error)?;
+    if deleted == 0 {
+        return Err(("NOT_FOUND".into(), "Trusted key not found".into(), None));
+    }
+    let profiles_updated = recompute_profile_trust(db)?;
+    audit(
+        db,
+        "network.remove_trusted_key",
+        Some(&key_id),
+        json!({ "profiles_updated": profiles_updated }),
+    );
+    Ok(json!({
+        "removed": true,
+        "key_id": key_id,
+        "profiles_updated": profiles_updated,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2546,10 +3435,16 @@ mod tests {
         let mut state = new_state();
         let providers = ok(call(&mut state, "intelligence.providers", json!({})));
         let providers = providers["providers"].as_array().unwrap();
-        assert_eq!(providers.len(), 1);
+        assert_eq!(providers.len(), 2);
         assert_eq!(providers[0]["id"], "local-evidence");
         assert_eq!(providers[0]["kind"], "local");
         assert_eq!(providers[0]["requires_network"], false);
+        assert_eq!(providers[0]["available"], true);
+        assert_eq!(providers[1]["id"], "local-llm");
+        assert_eq!(providers[1]["kind"], "local");
+        assert_eq!(providers[1]["requires_network"], false);
+        // Without NOVA_LLM_MODEL the optional local LLM provider stays disabled.
+        assert_eq!(providers[1]["available"], false);
 
         let rules = ok(call(&mut state, "intelligence.failure_rules", json!({})));
         assert!(rules["rules"].as_array().unwrap().len() >= 10);
@@ -2719,5 +3614,537 @@ mod tests {
             )),
             "INVALID_PARAMS"
         );
+    }
+
+    // ----- Compatibility Network (Phase 7) tests -----
+
+    fn fingerprint_a() -> String {
+        "a".repeat(64)
+    }
+
+    fn seed_network_fixture(state: &mut AppState) {
+        let fp = fingerprint_a();
+        let dna = json!({
+            "id": "dna1",
+            "schema_version": "1.0",
+            "executable": { "path": "/g/Game.exe", "file_name": "Game.exe", "sha256": fp, "size_bytes": 1234 },
+            "binary": { "format": "PE32+", "arch": "x86_64", "subsystem": "windows", "is_pe": true },
+            "engine": { "name": "Unity", "confidence": "high", "evidence": [] },
+            "graphics_apis": [
+                { "api": "Direct3D", "version": "11", "confidence": "high", "evidence": [] }
+            ],
+            "dependencies": [], "imports": [], "config_files": [], "launch_hints": [], "signals": [],
+            "confidence_overall": "high",
+            "analyzed_at": "2026-12-26T00:00:00Z"
+        });
+        let game_payload = json!({
+            "id": "game1",
+            "display_name": "Game.exe",
+            "path": "/g/Game.exe",
+            "size_bytes": 1234,
+            "fingerprint_sha256": fp,
+            "source_root": "/g",
+            "last_seen_at": "2026-12-26T00:00:00Z",
+            "dna": dna
+        });
+        state
+            .db
+            .execute(
+                "INSERT INTO games (id, fingerprint_sha256, path, display_name, size_bytes, source_root, last_seen_at, payload_json) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                params!["game1", fp, "/g/Game.exe", "Game.exe", 1234i64, "/g", "2026-12-26T00:00:00Z", game_payload.to_string()],
+            )
+            .unwrap();
+        state
+            .db
+            .execute(
+                "INSERT INTO game_dna (id, game_id, analyzed_at, confidence_overall, payload_json) VALUES (?1,?2,?3,?4,?5)",
+                params!["dna1", "game1", "2026-12-26T00:00:00Z", "high", dna.to_string()],
+            )
+            .unwrap();
+        let report = json!({
+            "id": "report1",
+            "game_name": "Game.exe",
+            "game_path": "/g/Game.exe",
+            "game_dna_id": "dna1",
+            "hardware_snapshot_id": "hw1",
+            "status": "Experimental",
+            "verdict": "Potentially runnable. Execution was not tested.",
+            "confidence": "low",
+            "recommended_runtime": null,
+            "recommended_graphics_backend": { "value": "DXVK", "reason": "Direct3D 11 detected", "confidence": "low" },
+            "recommended_profile": "Balanced",
+            "blockers": [],
+            "warnings": ["No execution test performed."],
+            "evidence": ["Binary: PE32+ x86_64"],
+            "execution_tested": false,
+            "created_at": "2026-12-26T00:00:00Z"
+        });
+        state
+            .db
+            .execute(
+                "INSERT INTO reports (id, game_id, game_dna_id, hardware_snapshot_id, status, confidence, created_at, payload_json) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                params!["report1", "game1", "dna1", "hw1", "Experimental", "low", "2026-12-26T00:00:00Z", report.to_string()],
+            )
+            .unwrap();
+        let hw = json!({
+            "id": "hw1",
+            "model_name": "Mac16,1",
+            "model_identifier": "Mac16,1",
+            "cpu": { "arch": "arm64" },
+            "gpu": { "name": "Apple M4" },
+            "os": { "version": "26.3" },
+            "memory": { "total_bytes": 17179869184u64 }
+        });
+        state
+            .db
+            .execute(
+                "INSERT INTO hardware_snapshots (id, captured_at, payload_json) VALUES (?1,?2,?3)",
+                params!["hw1", "2026-12-26T00:00:00Z", hw.to_string()],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn network_passport_export_import_and_tamper_detection() {
+        let mut state = new_state();
+        seed_network_fixture(&mut state);
+
+        assert_eq!(
+            err_code(call(&mut state, "network.export_passport", json!({}))),
+            "INVALID_PARAMS"
+        );
+        assert_eq!(
+            err_code(call(
+                &mut state,
+                "network.export_passport",
+                json!({ "report_id": "missing" })
+            )),
+            "NOT_FOUND"
+        );
+
+        // A report with no linked game / DNA cannot produce a passport.
+        let orphan = json!({
+            "id": "report-orphan",
+            "game_name": "Orphan.exe",
+            "game_path": "/nowhere/Orphan.exe",
+            "status": "Unknown",
+            "verdict": "Unknown",
+            "confidence": "low",
+            "evidence": [],
+            "blockers": [],
+            "warnings": [],
+            "created_at": "2026-12-26T00:00:00Z"
+        });
+        state
+            .db
+            .execute(
+                "INSERT INTO reports (id, game_id, game_dna_id, hardware_snapshot_id, status, confidence, created_at, payload_json) VALUES (?1,NULL,NULL,NULL,?2,?3,?4,?5)",
+                params!["report-orphan", "Unknown", "low", "2026-12-26T00:00:00Z", orphan.to_string()],
+            )
+            .unwrap();
+        let orphan_err = call(
+            &mut state,
+            "network.export_passport",
+            json!({ "report_id": "report-orphan" }),
+        );
+        assert!(!orphan_err.ok);
+        assert_eq!(orphan_err.error.unwrap().code, "INVALID_STATE");
+
+        let exported = ok(call(
+            &mut state,
+            "network.export_passport",
+            json!({ "report_id": "report1" }),
+        ));
+        let passport = exported["passport"].clone();
+        assert_eq!(passport["kind"], "nova.compatibility_passport");
+        assert_eq!(passport["schema_version"], "1.0");
+        assert_eq!(passport["provenance"]["origin"], "local_export");
+        assert_eq!(passport["game"]["fingerprint_sha256"], fingerprint_a());
+        assert_eq!(passport["game"]["name"], "Game.exe");
+        assert_eq!(passport["game"]["engine"], "Unity");
+        assert_eq!(passport["game"]["graphics_apis"][0], "Direct3D 11");
+        assert_eq!(passport["host"]["model_name"], "Mac16,1");
+        assert_eq!(passport["host"]["memory_gb"], 16);
+        assert_eq!(passport["diagnostic"]["source_report_id"], "report1");
+        assert_eq!(passport["diagnostic"]["execution_tested"], false);
+        assert_eq!(
+            passport["diagnostic"]["recommended_graphics_backend"]["value"],
+            "DXVK"
+        );
+        let digest = exported["digest"].as_str().unwrap().to_string();
+        assert_eq!(digest.len(), 64);
+        assert_eq!(passport["integrity"]["digest"], digest);
+        assert_eq!(passport["integrity"]["algorithm"], "sha256");
+        assert!(exported["suggested_filename"]
+            .as_str()
+            .unwrap()
+            .ends_with(".json"));
+
+        // Export without host details keeps the section empty.
+        let no_host = ok(call(
+            &mut state,
+            "network.export_passport",
+            json!({ "report_id": "report1", "include_host": false }),
+        ));
+        assert!(no_host["passport"]["host"]["model_name"].is_null());
+        assert!(no_host["passport"]["host"]["gpu_name"].is_null());
+        assert!(no_host["passport"]["host"]["memory_gb"].is_null());
+
+        let listed = ok(call(&mut state, "network.list_passports", json!({})));
+        let entries = listed["passports"].as_array().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().all(|e| e["origin"] == "export"));
+        assert!(entries.iter().all(|e| e["passport"]["id"].is_string()));
+
+        // Tampered content fails the integrity digest and is not cached.
+        let mut tampered = passport.clone();
+        tampered["diagnostic"]["verdict"] = json!("Runs flawlessly at 120 FPS");
+        let tamper_err = call(
+            &mut state,
+            "network.import_passport",
+            json!({ "passport": tampered }),
+        );
+        assert!(!tamper_err.ok);
+        let e = tamper_err.error.unwrap();
+        assert_eq!(e.code, "INTEGRITY_MISMATCH");
+        assert!(e.details.is_some());
+        assert_eq!(
+            ok(call(&mut state, "network.list_passports", json!({})))["passports"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+
+        // Extra unknown field also invalidates the digest.
+        let mut extra = passport.clone();
+        extra["injected"] = json!(true);
+        assert_eq!(
+            err_code(call(
+                &mut state,
+                "network.import_passport",
+                json!({ "passport": extra })
+            )),
+            "INTEGRITY_MISMATCH"
+        );
+        assert_eq!(
+            err_code(call(
+                &mut state,
+                "network.import_passport",
+                json!({ "passport": "not-an-object" })
+            )),
+            "INVALID_PARAMS"
+        );
+
+        // Valid passport imports into a fresh DB, cached idempotently.
+        let mut fresh = new_state();
+        let imported = ok(call(
+            &mut fresh,
+            "network.import_passport",
+            json!({ "passport": passport }),
+        ));
+        assert_eq!(imported["digest"], digest);
+        assert_eq!(imported["cached"], true);
+        assert_eq!(imported["already_cached"], false);
+        assert_eq!(imported["verification"]["integrity"], "verified");
+        assert_eq!(imported["verification"]["signed"], false);
+        assert_eq!(imported["passport"]["id"], passport["id"]);
+
+        let again = ok(call(
+            &mut fresh,
+            "network.import_passport",
+            json!({ "passport": passport }),
+        ));
+        assert_eq!(again["already_cached"], true);
+        assert_eq!(again["replaced_different_content"], false);
+
+        let listed = ok(call(&mut fresh, "network.list_passports", json!({})));
+        let entries = listed["passports"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["origin"], "import");
+        assert_eq!(entries[0]["game_name"], "Game.exe");
+        assert_eq!(entries[0]["game_fingerprint"], fingerprint_a());
+        assert_eq!(entries[0]["report_id"], "report1");
+        assert_eq!(entries[0]["digest"], digest);
+        assert_eq!(
+            entries[0]["passport"]["diagnostic"]["verdict"],
+            passport["diagnostic"]["verdict"]
+        );
+
+        let pid = passport["id"].as_str().unwrap().to_string();
+        ok(call(&mut fresh, "network.delete_passport", json!({ "id": pid })));
+        assert_eq!(
+            err_code(call(&mut fresh, "network.delete_passport", json!({ "id": pid }))),
+            "NOT_FOUND"
+        );
+        assert!(ok(call(&mut fresh, "network.list_passports", json!({})))["passports"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+    }
+
+    fn sample_profile_value() -> Value {
+        json!({
+            "schema_version": "1.0",
+            "kind": "nova.community_profile",
+            "id": "prof-unsigned",
+            "created_at": "2026-12-26T00:00:00Z",
+            "game": { "name": "Game.exe", "fingerprint_sha256": fingerprint_a() },
+            "author": "tester",
+            "outcome": "Works",
+            "runtime": "Wine 9.0 (community)",
+            "graphics_backend": "dxvk",
+            "macos_version": "26.3",
+            "hardware": "Apple M2, 16 GB",
+            "execution_tested": true,
+            "confidence": "medium",
+            "notes": "Launched with -dx11",
+            "evidence": ["Played for 30 minutes"],
+            "signature": null
+        })
+    }
+
+    fn signed_profile_value() -> (Value, String) {
+        let mut value = sample_profile_value();
+        value["id"] = json!("prof-1");
+        let mut profile: CommunityProfile = serde_json::from_value(value).unwrap();
+        nova_network::sign_profile(&mut profile, &"07".repeat(32)).unwrap();
+        let public_key = profile.signature.as_ref().unwrap().public_key_hex.clone();
+        (serde_json::to_value(&profile).unwrap(), public_key)
+    }
+
+    #[test]
+    fn network_profiles_signature_trust_and_cache() {
+        let mut state = new_state();
+
+        // Unsigned profile: cached but unverified and honest about it.
+        let unsigned = sample_profile_value();
+        let imported = ok(call(
+            &mut state,
+            "network.import_profile",
+            json!({ "profile": unsigned }),
+        ));
+        assert_eq!(imported["trust"]["signature_status"], "unsigned");
+        assert_eq!(imported["trust"]["trust_level"], "unverified");
+        assert!(imported["trust"]["key_id"].is_null());
+        assert_eq!(imported["cached"], true);
+        assert_eq!(imported["already_cached"], false);
+
+        // Invalid outcome / malformed profile rejected without caching.
+        let mut bad = sample_profile_value();
+        bad["outcome"] = json!("DefinitelyWorks");
+        assert_eq!(
+            err_code(call(
+                &mut state,
+                "network.import_profile",
+                json!({ "profile": bad })
+            )),
+            "INVALID_FORMAT"
+        );
+        assert_eq!(
+            err_code(call(
+                &mut state,
+                "network.import_profile",
+                json!({ "profile": { "id": "missing-fields" } })
+            )),
+            "INVALID_FORMAT"
+        );
+        assert_eq!(
+            err_code(call(&mut state, "network.import_profile", json!({}))),
+            "INVALID_PARAMS"
+        );
+
+        // Signed profile with an unknown key: signature valid, trust not granted.
+        let (signed, public_key_hex) = signed_profile_value();
+        let imported = ok(call(
+            &mut state,
+            "network.import_profile",
+            json!({ "profile": signed }),
+        ));
+        assert_eq!(imported["trust"]["signature_status"], "valid");
+        assert_eq!(imported["trust"]["trust_level"], "signature_verified");
+        let key_id = imported["trust"]["key_id"].as_str().unwrap().to_string();
+        assert_eq!(key_id.len(), 16);
+        assert!(imported["trust"]["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n.as_str().unwrap_or("").contains("not in your local trusted-key list")));
+
+        // Re-import is idempotent.
+        let again = ok(call(
+            &mut state,
+            "network.import_profile",
+            json!({ "profile": signed }),
+        ));
+        assert_eq!(again["already_cached"], true);
+        assert_eq!(again["replaced_different_content"], false);
+
+        // Tampered signed profile (content changed after signing) is rejected.
+        let mut tampered = signed.clone();
+        tampered["notes"] = json!("Played flawlessly at 120 FPS");
+        assert_eq!(
+            err_code(call(
+                &mut state,
+                "network.import_profile",
+                json!({ "profile": tampered })
+            )),
+            "INVALID_SIGNATURE"
+        );
+
+        // Trust the key: cached profiles are re-evaluated.
+        let added = ok(call(
+            &mut state,
+            "network.add_trusted_key",
+            json!({ "public_key_hex": public_key_hex, "label": "Test key" }),
+        ));
+        assert_eq!(added["already_present"], false);
+        assert_eq!(added["key"]["key_id"], key_id);
+        assert_eq!(added["key"]["label"], "Test key");
+        assert_eq!(added["profiles_updated"], 1);
+        let second_add = ok(call(
+            &mut state,
+            "network.add_trusted_key",
+            json!({ "public_key_hex": public_key_hex }),
+        ));
+        assert_eq!(second_add["already_present"], true);
+        assert_eq!(second_add["key"]["label"], "Test key");
+        assert_eq!(second_add["profiles_updated"], 0);
+        assert_eq!(
+            err_code(call(
+                &mut state,
+                "network.add_trusted_key",
+                json!({ "public_key_hex": "zz" })
+            )),
+            "INVALID_KEY"
+        );
+
+        let keys = ok(call(&mut state, "network.trusted_keys", json!({})));
+        assert_eq!(keys["keys"].as_array().unwrap().len(), 1);
+        assert_eq!(keys["keys"][0]["key_id"], key_id);
+
+        let listed = ok(call(&mut state, "network.list_profiles", json!({})));
+        let profiles = listed["profiles"].as_array().unwrap();
+        assert_eq!(profiles.len(), 2);
+        let signed_row = profiles
+            .iter()
+            .find(|p| p["id"] == "prof-1")
+            .unwrap();
+        assert_eq!(signed_row["trust_level"], "trusted_key");
+        assert_eq!(signed_row["signature_status"], "valid");
+        assert_eq!(signed_row["key_id"], key_id);
+        assert_eq!(signed_row["execution_tested"], true);
+        assert_eq!(signed_row["profile"]["outcome"], "Works");
+        assert!(signed_row["trust"]["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n.as_str().unwrap_or("").contains("authenticates the signing key")));
+
+        // Filter by game fingerprint (case-insensitive) and reject malformed filters.
+        let filtered = ok(call(
+            &mut state,
+            "network.list_profiles",
+            json!({ "game_fingerprint": "A".repeat(64) }),
+        ));
+        assert_eq!(filtered["profiles"].as_array().unwrap().len(), 2);
+        let none = ok(call(
+            &mut state,
+            "network.list_profiles",
+            json!({ "game_fingerprint": "b".repeat(64) }),
+        ));
+        assert_eq!(none["profiles"].as_array().unwrap().len(), 0);
+        assert_eq!(
+            err_code(call(
+                &mut state,
+                "network.list_profiles",
+                json!({ "game_fingerprint": "not-hex" })
+            )),
+            "INVALID_PARAMS"
+        );
+
+        // Removing the trusted key downgrades the profile back to signature_verified.
+        let removed = ok(call(
+            &mut state,
+            "network.remove_trusted_key",
+            json!({ "key_id": key_id }),
+        ));
+        assert_eq!(removed["removed"], true);
+        assert_eq!(removed["profiles_updated"], 1);
+        assert_eq!(
+            err_code(call(
+                &mut state,
+                "network.remove_trusted_key",
+                json!({ "key_id": key_id })
+            )),
+            "NOT_FOUND"
+        );
+        let listed = ok(call(&mut state, "network.list_profiles", json!({})));
+        let signed_row = listed["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == "prof-1")
+            .unwrap();
+        assert_eq!(signed_row["trust_level"], "signature_verified");
+
+        // A second profile with its own valid signature (key already removed above).
+        let mut second_value = sample_profile_value();
+        second_value["id"] = json!("prof-2");
+        second_value["notes"] = json!("Different profile id");
+        let mut second_profile: CommunityProfile = serde_json::from_value(second_value).unwrap();
+        nova_network::sign_profile(&mut second_profile, &"07".repeat(32)).unwrap();
+        let second = serde_json::to_value(&second_profile).unwrap();
+        let imported_second = ok(call(
+            &mut state,
+            "network.import_profile",
+            json!({ "profile": second }),
+        ));
+        assert_eq!(imported_second["trust"]["trust_level"], "signature_verified");
+        assert_eq!(imported_second["already_cached"], false);
+        // Unsigned profile with the same id "prof-1" but different content replaces the signed one.
+        let mut unsigned_replacement = sample_profile_value();
+        unsigned_replacement["id"] = json!("prof-1");
+        unsigned_replacement["notes"] = json!("Replacement content");
+        let replaced = ok(call(
+            &mut state,
+            "network.import_profile",
+            json!({ "profile": unsigned_replacement }),
+        ));
+        assert_eq!(replaced["replaced_different_content"], true);
+        assert_eq!(replaced["already_cached"], false);
+        assert!(replaced["trust"]["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n.as_str().unwrap_or("").contains("same id but different content")));
+
+        // Delete cached profile.
+        ok(call(
+            &mut state,
+            "network.delete_profile",
+            json!({ "id": "prof-2" }),
+        ));
+        assert_eq!(
+            err_code(call(
+                &mut state,
+                "network.delete_profile",
+                json!({ "id": "prof-2" })
+            )),
+            "NOT_FOUND"
+        );
+        let listed = ok(call(&mut state, "network.list_profiles", json!({})));
+        assert_eq!(listed["profiles"].as_array().unwrap().len(), 2);
+
+        // Audit trail recorded for mutations.
+        let audit_count: i64 = state
+            .db
+            .query_row(
+                "SELECT COUNT(*) FROM audit_log WHERE action LIKE 'network.%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(audit_count >= 8, "expected network audit entries, got {audit_count}");
     }
 }

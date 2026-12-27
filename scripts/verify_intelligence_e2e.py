@@ -21,6 +21,8 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CORE = os.environ.get(
@@ -29,7 +31,12 @@ CORE = os.environ.get(
 DB_PATH = os.environ.get(
     "NOVA_E2E_DB", os.path.join(tempfile.gettempdir(), "nova-intelligence-e2e.db")
 )
-ENV = {**os.environ, "NOVA_DB_PATH": DB_PATH}
+# Drop any NOVA_LLM_* inherited from the caller so the metadata checks are
+# deterministic; LLM checks pass their own environment explicitly.
+ENV = {
+    **{k: v for k, v in os.environ.items() if not k.startswith("NOVA_LLM_")},
+    "NOVA_DB_PATH": DB_PATH,
+}
 
 failures = []
 
@@ -42,14 +49,15 @@ def check(cond, msg):
         failures.append(msg)
 
 
-def call(reqs):
+def call(reqs, extra_env=None):
+    env = {**ENV, **(extra_env or {})}
     p = subprocess.Popen(
         [CORE],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
-        env=ENV,
+        env=env,
     )
     inp = "".join(json.dumps(r) + "\n" for r in reqs)
     out, err = p.communicate(inp, timeout=30)
@@ -57,8 +65,11 @@ def call(reqs):
     return [json.loads(line) for line in lines], err
 
 
-def call_one(req_id, method, params):
-    res, err = call([{"id": req_id, "version": "1.0", "method": method, "params": params}])
+def call_one(req_id, method, params, extra_env=None):
+    res, err = call(
+        [{"id": req_id, "version": "1.0", "method": method, "params": params}],
+        extra_env=extra_env,
+    )
     if not res:
         raise RuntimeError(f"{method}: no response (stderr: {err})")
     return res[0]
@@ -72,6 +83,71 @@ def reset_db():
             pass
 
 
+class MockLlm:
+    """Loopback HTTP server emulating Ollama and OpenAI-compatible chat APIs."""
+
+    def __init__(self):
+        self.mode = "valid"
+        self.requests = []
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length).decode("utf-8")
+                outer.requests.append({
+                    "path": self.path,
+                    "headers": {k.lower(): v for k, v in self.headers.items()},
+                    "body": raw,
+                })
+                ids = []
+                try:
+                    req = json.loads(raw)
+                    user_content = json.loads(req["messages"][1]["content"])
+                    ids = [e["id"] for e in user_content.get("evidence", [])]
+                except Exception:
+                    pass
+                if outer.mode == "valid":
+                    content = json.dumps({
+                        "summary": "Mock local LLM summary from supplied evidence only. This is an evidence-bound explanation, not an execution test.",
+                        "claims": [{
+                            "text": "Supplied evidence item was recorded.",
+                            "evidence_refs": ids[:1],
+                            "confidence": "low",
+                        }],
+                        "limitations": ["Mock model output for E2E verification."],
+                    })
+                elif outer.mode == "unknown_ref":
+                    content = json.dumps({
+                        "summary": "Invented summary.",
+                        "claims": [{"text": "Invented claim.", "evidence_refs": ["not-a-real-evidence-id"], "confidence": "high"}],
+                    })
+                else:
+                    content = "this is not JSON"
+                if self.path.endswith("/chat/completions"):
+                    payload = {"choices": [{"message": {"role": "assistant", "content": content}}]}
+                else:
+                    payload = {"model": "e2e-local-model", "message": {"role": "assistant", "content": content}, "done": True}
+                body = json.dumps(payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
 def main():
     if not os.path.isfile(CORE):
         print(f"nova-core not found at {CORE}. Build it with: cargo build -p nova-core")
@@ -83,16 +159,28 @@ def main():
     print(f"DB: {DB_PATH}")
     print("=" * 60)
 
-    # 1. Providers metadata: only local deterministic provider, no network.
+    # 1. Providers metadata: deterministic local + optional local LLM (disabled by default).
     res = call_one("p1", "intelligence.providers", {})
     check(res["ok"], "intelligence.providers responds ok")
     providers = res["result"]["providers"]
-    check(len(providers) == 1, f"exactly 1 provider registered: {len(providers)}")
-    prov = providers[0]
-    check(prov["id"] == "local-evidence", f"provider id: {prov['id']}")
-    check(prov["kind"] == "local", "provider kind is local")
-    check(prov["requires_network"] is False, "provider requires no network")
-    check(prov["model"] is None, "provider uses no generative model")
+    check(len(providers) == 2, f"exactly 2 local providers registered: {len(providers)}")
+    by_id = {p["id"]: p for p in providers}
+    prov = by_id.get("local-evidence", {})
+    check(prov.get("id") == "local-evidence", f"provider id: {prov.get('id')}")
+    check(prov.get("kind") == "local", "provider kind is local")
+    check(prov.get("requires_network") is False, "provider requires no network")
+    check(prov.get("model") is None, "deterministic provider uses no generative model")
+    check(prov.get("available") is True, "deterministic provider is available")
+    llm = by_id.get("local-llm", {})
+    check(llm.get("kind") == "local", "local-llm kind is local")
+    check(llm.get("requires_network") is False, "local-llm requires no remote network")
+    check(llm.get("available") is False, "local-llm is disabled without NOVA_LLM_MODEL")
+    res = call_one("p1b", "intelligence.explain", {
+        "provider_id": "local-llm",
+        "extra_evidence": [{"id": "x", "source": "t", "kind": "fact", "text": "fact"}],
+    })
+    check(not res["ok"] and res["error"]["code"] == "PROVIDER_UNAVAILABLE",
+          f"disabled local-llm -> PROVIDER_UNAVAILABLE ({res.get('error', {}).get('code')})")
 
     # 2. Catalogs.
     res = call_one("p2", "intelligence.failure_rules", {})
@@ -277,6 +365,109 @@ def main():
     res = call_one("g5", "intelligence.diagnose_shader", {})
     check(not res["ok"] and res["error"]["code"] == "INVALID_PARAMS",
           "diagnose_shader without input -> INVALID_PARAMS")
+
+    # 9. Optional local LLM provider (loopback mock server, no remote network).
+    print()
+    print("  -- Optional local LLM provider (loopback only)")
+    llm = MockLlm()
+    llm_env = {
+        "NOVA_LLM_MODEL": "e2e-local-model",
+        "NOVA_LLM_API": "ollama",
+        "NOVA_LLM_BASE_URL": f"http://127.0.0.1:{llm.port}",
+    }
+    extra = [
+        {"id": "llm-fact", "source": "e2e", "kind": "fact", "text": "Binary: PE32+ x86_64"},
+        {"id": "llm-warn", "source": "e2e", "kind": "warning", "text": "No execution test performed."},
+    ]
+    try:
+        res = call_one("l1", "intelligence.providers", {}, extra_env=llm_env)
+        p2 = {p["id"]: p for p in res["result"]["providers"]}
+        check(p2["local-llm"]["available"] is True,
+              "local-llm becomes available when NOVA_LLM_MODEL is set")
+        check(p2["local-llm"]["model"] == "e2e-local-model",
+              "local-llm reports configured model")
+        check(p2["local-llm"]["kind"] == "local" and p2["local-llm"]["requires_network"] is False,
+              "local-llm is local and loopback-only")
+
+        res = call_one("l2", "intelligence.explain",
+                       {"provider_id": "local-llm", "extra_evidence": extra}, extra_env=llm_env)
+        check(res["ok"], f"local-llm explain ok ({res.get('error')})")
+        llm_expl = res["result"]
+        check(llm_expl["provider_id"] == "local-llm", "explanation provider is local-llm")
+        check(llm_expl["provider_kind"] == "local", "local-llm provider kind local")
+        check(llm_expl["uses_network"] is False,
+              "local-llm output keeps uses_network=false (loopback only)")
+        check(len(llm_expl["claims"]) == 1
+              and llm_expl["claims"][0]["evidence_refs"] == ["llm-fact"],
+              "LLM claim cites supplied evidence id")
+        check(any("loopback" in l.lower() for l in llm_expl["limitations"]),
+              "LLM limitations disclose loopback local model")
+        check(any("can be wrong" in l.lower() for l in llm_expl["limitations"]),
+              "LLM limitations disclose model fallibility")
+        check(len(llm.requests) == 1, "local LLM server received exactly one request")
+        req0 = llm.requests[0]
+        check(req0["path"] == "/api/chat", f"Ollama path: {req0['path']}")
+        check("authorization" not in req0["headers"], "no API key header sent in Ollama mode")
+        sent_body = json.loads(req0["body"])
+        check(sent_body.get("model") == "e2e-local-model" and sent_body.get("stream") is False,
+              "request targets configured model, non-streaming")
+        user_payload = json.loads(sent_body["messages"][1]["content"])
+        check([e["id"] for e in user_payload["evidence"]] == ["llm-fact", "llm-warn"],
+              "only supplied evidence sent to local LLM")
+        check("evidence-bound" in sent_body["messages"][0]["content"].lower(),
+              "system prompt enforces evidence-bound JSON")
+        check("untrusted data" in sent_body["messages"][0]["content"].lower(),
+              "evidence is framed as untrusted data in system prompt")
+
+        llm.mode = "unknown_ref"
+        res = call_one("l3", "intelligence.explain",
+                       {"provider_id": "local-llm", "extra_evidence": extra}, extra_env=llm_env)
+        check(not res["ok"] and res["error"]["code"] == "POLICY_VIOLATION",
+              f"LLM output citing unknown evidence -> POLICY_VIOLATION ({res.get('error', {}).get('code')})")
+        llm.mode = "garbage"
+        res = call_one("l4", "intelligence.explain",
+                       {"provider_id": "local-llm", "extra_evidence": extra}, extra_env=llm_env)
+        check(not res["ok"] and res["error"]["code"] == "POLICY_VIOLATION",
+              f"LLM garbage output -> POLICY_VIOLATION ({res.get('error', {}).get('code')})")
+        res = call_one("l5", "intelligence.list_explanations", {})
+        check(len(res["result"]["explanations"]) == 2,
+              "only valid explanations persisted (deterministic + local-llm)")
+
+        llm.mode = "valid"
+        openai_env = {
+            **llm_env,
+            "NOVA_LLM_API": "openai",
+            "NOVA_LLM_API_KEY": "e2e-local-key",
+            "NOVA_LLM_BASE_URL": f"http://127.0.0.1:{llm.port}/v1",
+        }
+        res = call_one("l6", "intelligence.explain",
+                       {"provider_id": "local-llm", "extra_evidence": extra}, extra_env=openai_env)
+        check(res["ok"], f"OpenAI-compatible local LLM explain ok ({res.get('error')})")
+        req = llm.requests[-1]
+        check(req["path"] == "/v1/chat/completions", f"OpenAI-compatible path: {req['path']}")
+        check(req["headers"].get("authorization") == "Bearer e2e-local-key",
+              "optional local API key header sent")
+
+        remote_env = {**llm_env, "NOVA_LLM_BASE_URL": "http://example.com:11434"}
+        res = call_one("l7", "intelligence.providers", {}, extra_env=remote_env)
+        p3 = {p["id"]: p for p in res["result"]["providers"]}
+        check(p3["local-llm"]["available"] is False, "non-loopback LLM endpoint is refused")
+        desc = p3["local-llm"]["description"].lower()
+        check("not loopback" in desc or "invalid" in desc,
+              f"refusal reason surfaced: {p3['local-llm']['description']}")
+        res = call_one("l8", "intelligence.explain",
+                       {"provider_id": "local-llm", "extra_evidence": extra}, extra_env=remote_env)
+        check(not res["ok"] and res["error"]["code"] == "PROVIDER_UNAVAILABLE",
+              f"non-loopback endpoint -> PROVIDER_UNAVAILABLE ({res.get('error', {}).get('code')})")
+    finally:
+        llm.close()
+
+    res = call_one("l9", "intelligence.explain",
+                   {"provider_id": "local-llm", "extra_evidence": [
+                       {"id": "x", "source": "e2e", "kind": "fact", "text": "fact"}
+                   ]}, extra_env=llm_env)
+    check(not res["ok"] and res["error"]["code"] == "PROVIDER_UNAVAILABLE",
+          f"closed loopback server -> PROVIDER_UNAVAILABLE ({res.get('error', {}).get('code')})")
 
     print()
     if failures:

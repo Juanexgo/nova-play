@@ -9,6 +9,7 @@ enum NavPage: String, CaseIterable, Identifiable {
     case lab = "AutoLab"
     case autopilot = "Autopilot"
     case intelligence = "Intelligence"
+    case network = "Network"
     case settings = "Settings"
     var id: String { rawValue }
     var icon: String {
@@ -20,6 +21,7 @@ enum NavPage: String, CaseIterable, Identifiable {
         case .lab: return "flask"
         case .autopilot: return "gauge.with.dots.needle.67percent"
         case .intelligence: return "sparkles"
+        case .network: return "network"
         case .settings: return "gearshape"
         }
     }
@@ -65,6 +67,13 @@ final class AppModel: ObservableObject {
     @Published var selectedShaderForExplanation: String? = nil
     @Published var selectedBenchmarkForExplanation: String? = nil
     @Published var selectedProviderID: String = "local-evidence"
+    // Compatibility Network (Phase 7)
+    @Published var passports: [JSONValue] = []
+    @Published var communityProfiles: [JSONValue] = []
+    @Published var trustedKeys: [JSONValue] = []
+    @Published var lastExportedPassport: JSONValue? = nil
+    @Published var lastImportedPassport: JSONValue? = nil
+    @Published var lastImportedProfile: JSONValue? = nil
 
     var selectedGame: GameItem? { games.first { $0.id == selectedGameID } }
     var selectedExperiment: JSONValue? {
@@ -84,6 +93,7 @@ final class AppModel: ObservableObject {
             await refreshExperiments()
             await refreshAutopilot()
             await refreshIntelligence()
+            await refreshNetwork()
         } catch {
             self.error = error.localizedDescription
             status = "Core unavailable"
@@ -231,6 +241,7 @@ struct ContentView: View {
         case .lab: AutoLabView(model: model)
         case .autopilot: AutopilotView(model: model)
         case .intelligence: IntelligenceView(model: model)
+        case .network: NetworkView(model: model)
         case .settings: SettingsView(model: model)
         }
     }
@@ -637,7 +648,7 @@ struct SettingsView: View {
     var body: some View {
         Form {
             Section("NOVA PLAY") {
-                LabeledContent("Version", value: "0.3.0 (Intelligence Layer)")
+                LabeledContent("Version", value: "0.4.0 (Compatibility Network)")
                 LabeledContent("Mode", value: "Local-first / Evidence-driven")
                 LabeledContent("Core", value: model.status)
             }
@@ -650,7 +661,7 @@ struct SettingsView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section("Limitations") {
-                Text("NOVA does not launch games or measure FPS itself yet. AutoLab only stores benchmark results imported from real measurements, and Performance Autopilot records reversible proposals without modifying system settings. Intelligence explanations come from a local deterministic provider that only cites supplied evidence — no LLM or network is used.")
+                Text("NOVA does not launch games or measure FPS itself yet. AutoLab only stores benchmark results imported from real measurements, and Performance Autopilot records reversible proposals without modifying system settings. Intelligence explanations come from a deterministic local provider that only cites supplied evidence; an optional local LLM works only against a model server you run on this Mac at a loopback address (no cloud provider). Compatibility Network exchanges signed/sealed JSON files you import and export yourself: there is no sync server and no telemetry.")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }

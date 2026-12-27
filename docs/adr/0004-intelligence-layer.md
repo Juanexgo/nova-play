@@ -1,6 +1,6 @@
 # ADR 0004 — Intelligence Layer: rule-based failure/shader findings and evidence-bound local explanations
 
-- Status: Accepted
+- Status: Accepted (amended by ADR 0005: an optional loopback-only `local-llm` provider is now registered alongside `local-evidence`; a deterministic-only registry remains available)
 - Date: 2026-12-26
 - Context: Phase 6 (Intelligence Layer)
 

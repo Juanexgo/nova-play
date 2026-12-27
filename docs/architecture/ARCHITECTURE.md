@@ -113,13 +113,23 @@ Modular, local-first, evidence-driven system with a **SwiftUI macOS app** (prese
 - Candidate mitigations are unverified suggestions for controlled experiments (e.g., AutoLab); NOVA never applies them.
 
 ### AI Explanations (`crates/nova-ai`)
-- `ExplanationProvider` trait (`info`, `explain`) + `ProviderRegistry`. Only `local-evidence` is registered: a deterministic template provider that composes claims strictly from supplied `EvidenceItem`s and cites their IDs. `provider_kind: "local"`, `uses_network: false`, `model: null`.
+- `ExplanationProvider` trait (`info`, `explain`) + `ProviderRegistry`. `ProviderRegistry::with_defaults()` registers two local providers:
+  - `local-evidence` (always available): deterministic template provider that composes claims strictly from supplied `EvidenceItem`s and cites their IDs. `provider_kind: "local"`, `uses_network: false`, `model: null`.
+  - `local-llm` (optional, disabled unless `NOVA_LLM_MODEL` is set): calls a user-run model server on **loopback only** — Ollama `/api/chat` or OpenAI-compatible `/v1/chat/completions` (LM Studio, llama.cpp) — via a small blocking HTTP/1.1 client on std::net. Config from `NOVA_LLM_MODEL`, `NOVA_LLM_API` (`ollama` default | `openai`), `NOVA_LLM_BASE_URL` (defaults `http://127.0.0.1:11434` or `http://127.0.0.1:1234/v1`), `NOVA_LLM_TIMEOUT_SECS` (5–300, default 60), optional `NOVA_LLM_API_KEY`. Only plain `http://` with literal loopback host (`127.0.0.1`, `localhost`, `[::1]`) is accepted; userinfo/query/https/non-loopback are refused and disable the provider. Responses are capped at 512 KiB; provider output is strict JSON, has unknown/unsupported evidence refs rejected, lengths clamped, honest limitations appended, and passes `validate_explanation`; still reported as `provider_kind: "local"`, `uses_network: false`.
+  - `ProviderRegistry::deterministic_only()` exists for callers/tests that want no LLM at all.
 - `validate_request` enforces 1–64 evidence items with unique IDs and bounded text; `validate_explanation` rejects empty claims, claims without references, unknown references, or network-using output in this phase.
 - `nova-core` gathers evidence only from stored/inline artifacts (compatibility report, failure classification, shader diagnosis, stored benchmark result, caller-supplied extra evidence), so explanations cannot invent facts or performance deltas.
 
-### Compatibility / Knowledge (`crates/nova-compatibility`, `nova-knowledge`)
-- Compatibility Passport model and SQLite persistence.
-- Local-first; sync interface defined but disabled.
+### Compatibility Diagnostics (`crates/nova-compatibility`)
+- Deterministic rules that turn Game DNA + hardware snapshot + detected runtimes into the stored diagnostic report (`status`, `verdict`, recommendations, blockers/warnings, evidence, `execution_tested: false`); reports are persisted by `nova-core` and are the source for Compatibility Passport export. (`nova-knowledge` remains a placeholder directory, not a workspace member.)
+- Compatibility Network (Phase 7) is implemented in `crates/nova-network`; local-first, no sync.
+
+### Compatibility Network (`crates/nova-network`)
+- Pure, offline library (no HTTP client, no sync, no browsing) defining the exchange documents and trust math; file access and persistence stay in the app/`nova-core`.
+- **Compatibility Passport** (`nova.compatibility_passport`, schema `1.0`): portable JSON exported from a stored report linked to a scanned game (`fingerprint_sha256` required). Contains `provenance` (`origin: local_export`), `game` (name, fingerprint, size, arch, engine, graphics APIs), optional `host` (exporter's Mac: model, CPU arch, GPU, macOS, memory — omitted when the user unchecks host), `diagnostic` (source report id, generated_at, status, verdict, confidence, recommended runtime/backend/profile, blockers/warnings/evidence, `execution_tested`), and `integrity { algorithm: "sha256", digest }`. Digest = SHA-256 of canonical JSON (recursively sorted keys) with `integrity.digest` blanked, so edits, extra fields, or corruption are detected (`INTEGRITY_MISMATCH`). Not a signature.
+- **Community Profile** (`nova.community_profile`, schema `1.0`): optional user-submitted report keyed by game fingerprint (`outcome` ∈ `Works|Partial|Broken|Unknown`, `confidence` ∈ `low|medium|high`, runtime/backend/macOS/hardware/notes/evidence/`execution_tested`, self-declared author) with optional `signature { algorithm: "ed25519", key_id, public_key_hex, signature_hex, signed_at }`. Signing bytes = canonical JSON of the profile without `signature`. `key_id` = first 16 hex of SHA-256(public key). Unsigned → `unverified`; valid signature → `signature_verified`; valid signature whose key is in the local `trusted_keys` list → `trusted_key`. Any invalid signature → `INVALID_SIGNATURE`, rejected and never cached. Trust evaluation appends honest notes when unsigned, untrusted key, `execution_tested=false`, or no evidence.
+- **Signing CLI** (`nova-network-sign` binary in `nova-network`, developer tooling): `keygen` (32 bytes from `/dev/urandom`), `sign` (seed via `NOVA_PROFILE_SIGNING_KEY` or `--seed-file`), `verify` (with optional `--trusted-key`). Private keys never pass through IPC, the app, or SQLite.
+- **Local cache & trust list** in SQLite: `passports` (`origin` export/import, digest, fingerprint, report id, payload), `community_profiles` (hash, signature status, trust level, key id, trust notes, payload), `trusted_keys`. Adding/removing a trusted key re-evaluates every cached profile immediately. No network or sync server exists.
 
 ### Security (`crates/nova-security`)
 - Path allowlist validation (user-selected roots).
@@ -139,7 +149,9 @@ Modular, local-first, evidence-driven system with a **SwiftUI macOS app** (prese
 8. UI renders report with evidence/confidence labels.
 9. User creates an AutoLab experiment, adds configurations, imports measured benchmark results (JSON), and compares two results (A/B deltas + winner stored in SQLite).
 10. User selects a saved report + stored baseline result in Performance Autopilot → proposals persisted as the latest pending batch → apply creates a reversible record → validate against an imported post-change result (real delta only if baseline stored) → revert restores the record state.
-11. In the Intelligence page, the user classifies failure text (or a saved report), diagnoses shader symptoms against the static catalog, and generates an evidence-bound explanation citing report/failure/shader/benchmark evidence — all persisted in SQLite and audited; the local provider adds no facts beyond supplied evidence.
+11. In the Intelligence page, the user classifies failure text (or a saved report), diagnoses shader symptoms against the static catalog, and generates an evidence-bound explanation citing report/failure/shader/benchmark evidence — all persisted in SQLite and audited; the deterministic local provider adds no facts beyond supplied evidence, and the optional `local-llm` provider (loopback model server) must pass the same evidence/output policy.
+12. In the Network page, the user exports a Compatibility Passport from a stored diagnostic report (sealed with a canonical SHA-256 digest, cached with `origin=export`, saved as a JSON file via a macOS save panel) or imports a passport JSON file (digest verified, tampered files rejected, cached with `origin=import`). The app reads/writes files itself; `nova-core` never touches arbitrary paths.
+13. The user optionally imports a community profile JSON file (unsigned or Ed25519-signed) and manages a local trusted-key list. Signatures are verified out of band by the `nova-network-sign` CLI; `nova-core` verifies signatures/trust against `trusted_keys`, stores cache rows, and re-evaluates cached profiles when keys are added/removed. Everything is audited (`network.*`).
 
 ## 4. IPC design (MVP)
 
@@ -169,12 +181,14 @@ Methods (Phase 5 — Performance Autopilot): `adaptive.analyze_and_propose`, `ad
 
 Methods (Phase 6 — Intelligence Layer): `intelligence.providers`, `intelligence.failure_rules`, `intelligence.shader_catalog`, `intelligence.classify_failure`, `intelligence.list_failures`, `intelligence.diagnose_shader`, `intelligence.list_shader_diagnoses`, `intelligence.explain`, `intelligence.list_explanations`. Intelligence errors: `INVALID_PARAMS` (no evidence, bad request, policy-independent input errors), `UNKNOWN_PROVIDER`, `PROVIDER_UNAVAILABLE`, `POLICY_VIOLATION`, `NOT_FOUND`.
 
+Methods (Phase 7 — Compatibility Network): `network.export_passport`, `network.import_passport`, `network.list_passports`, `network.delete_passport`, `network.import_profile`, `network.list_profiles`, `network.delete_profile`, `network.trusted_keys`, `network.add_trusted_key`, `network.remove_trusted_key`. Network errors: `INVALID_PARAMS`, `NOT_FOUND`, `INVALID_STATE` (e.g. report has no linked game fingerprint to export), `INVALID_FORMAT`, `INTEGRITY_MISMATCH` (with `expected_digest` / `computed_digest` details), `INVALID_SIGNATURE`, `INVALID_KEY`.
+
 All state is persisted in SQLite; every `nova-core` invocation is stateless across processes. Mutating methods write `audit_log` entries and return typed error codes (`NOT_FOUND`, `INVALID_PARAMS`, `INVALID_STATE`, `NOT_APPLICABLE`, `UNKNOWN_PROVIDER`, `POLICY_VIOLATION`, ...).
 
 ## 5. Storage
 
 SQLite DB at `~/Library/Application Support/NovaPlay/nova-play.db` (override with `NOVA_DB_PATH` for tests).
-Migrations versioned in code. Tables: `hardware_snapshots`, `games`, `game_dna`, `runtimes`, `reports`, `audit_log`, Phase 4/5 tables `experiments`, `experiment_configurations`, `benchmark_results`, `ab_comparisons`, `optimization_records`, `optimization_proposals`, and Phase 6 tables `failure_classifications`, `shader_diagnoses`, `explanations` (see `DATA_MODEL.md`).
+Migrations versioned in code (current version 4). Tables: `hardware_snapshots`, `games`, `game_dna`, `runtimes`, `reports`, `audit_log`, Phase 4/5 tables `experiments`, `experiment_configurations`, `benchmark_results`, `ab_comparisons`, `optimization_records`, `optimization_proposals`, Phase 6 tables `failure_classifications`, `shader_diagnoses`, `explanations`, and Phase 7 tables `passports`, `community_profiles`, `trusted_keys` (see `DATA_MODEL.md`).
 
 ## 6. Security model
 
@@ -182,7 +196,7 @@ Migrations versioned in code. Tables: `hardware_snapshots`, `games`, `game_dna`,
 - Only scans user-selected directories.
 - No arbitrary command execution from AI or external input.
 - External processes (sysctl/system_profiler/etc.) invoked with fixed arguments.
-- No network required for MVP.
+- No remote network required or used by core flows: the optional `local-llm` provider only connects to a literal loopback host over `http://`; the Compatibility Network is pure offline JSON exchange (imports/exports via user-chosen files in the app).
 - Future downloads: HTTPS + checksum + signature required before use.
 
 ## 7. Extensibility
@@ -190,7 +204,8 @@ Migrations versioned in code. Tables: `hardware_snapshots`, `games`, `game_dna`,
 - New runtimes/backends implement a `RuntimeProvider` trait.
 - New analysis heuristics are additive and confidence-labeled.
 - IPC methods versioned; unknown fields ignored.
-- AI provider is a trait behind an evidence/output policy (`nova-ai::ExplanationProvider` + `validate_explanation`); only the local deterministic provider is registered, and network-using output is rejected in this phase.
+- AI provider is a trait behind an evidence/output policy (`nova-ai::ExplanationProvider` + `validate_explanation`); only local providers are registered (`local-evidence` deterministic and optional loopback-only `local-llm`), and network-using output is rejected.
+- Compatibility Network documents carry `schema_version`/`kind`; new fields are digest-covered, so format changes require a schema version bump. New signature algorithms/runtimes can be added behind validation, but only `sha256` (passport digest) and `ed25519` (profile signature) are accepted today.
 
 ## 8. Known limitations
 
@@ -200,7 +215,8 @@ Migrations versioned in code. Tables: `hardware_snapshots`, `games`, `game_dna`,
 - Optimization validation can only compute a real delta when the baseline benchmark result is stored in SQLite.
 - Failure classification is rule-based on supplied text and cannot inspect actual crash dumps or game logs automatically.
 - Shader diagnosis is catalog-based; matches depend on symptom wording and context and are not verified fixes.
-- Explanations come from a deterministic local template provider, not an LLM; no remote or local generative provider is implemented yet.
+- Explanations come from a deterministic local template provider by default; the optional local LLM (`local-llm`) requires a loopback model server you run yourself, is disabled unless configured, and its output remains bounded by the evidence policy. No remote/cloud provider exists.
+- Compatibility Network has no sync server, discovery, or auto-update; users must exchange JSON files themselves. Passport digests are integrity checks, not signatures. Community profiles are self-asserted claims: signatures authenticate keys, `trusted_key` only means the key is in your local list, and NOVA never verifies claims or applies their suggestions.
 - GPU metrics limited to what public APIs expose.
 - Game DNA heuristics may miss/misidentify engines; confidence is shown.
 - Runtime discovery is best-effort (paths/versions vary).

@@ -26,3 +26,4 @@ nova-adaptive = { path = "../nova-adaptive" }
 nova-failure-intelligence = { path = "../nova-failure-intelligence" }
 nova-shader-intelligence = { path = "../nova-shader-intelligence" }
 nova-ai = { path = "../nova-ai" }
+nova-network = { path = "../nova-network" }

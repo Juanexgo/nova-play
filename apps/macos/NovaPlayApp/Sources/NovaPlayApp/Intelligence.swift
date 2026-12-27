@@ -167,7 +167,7 @@ struct IntelligenceView: View {
             }
             .padding(.horizontal).padding(.top).padding(.bottom, 6)
 
-            Text("Rule-based failure classification + shader issue catalog + local evidence-bound explanations. No LLM, no network, no fabricated diagnosis or performance claims.")
+            Text("Rule-based failure classification + shader issue catalog + local evidence-bound explanations. The default provider is deterministic and offline (no LLM, no network). An optional free local LLM works only against Ollama / LM Studio / llama.cpp you run on this Mac at a loopback address (configured with NOVA_LLM_MODEL); there is no cloud provider.")
                 .font(.caption).foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal).padding(.bottom, 8)
@@ -210,6 +210,12 @@ struct ExplainTab: View {
             || model.selectedBenchmarkForExplanation != nil
     }
 
+    private var selectedProviderAvailable: Bool {
+        guard let p = model.providers.first(where: { $0["id"]?.stringValue == model.selectedProviderID }),
+              let available = p["available"]?.boolValue else { return false }
+        return available
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             GroupBox("Evidence Sources (choose at least one)") {
@@ -240,13 +246,20 @@ struct ExplainTab: View {
                     }
                     Picker("Provider", selection: $model.selectedProviderID) {
                         ForEach(Array(model.providers.enumerated()), id: \.offset) { _, p in
-                            Text("\(p["name"]?.stringValue ?? "Provider") [\(p["kind"]?.stringValue ?? "?")]")
+                            let available = p["available"]?.boolValue == true
+                            Text("\(p["name"]?.stringValue ?? "Provider") [\(p["kind"]?.stringValue ?? "?")]\(available ? "" : " (unavailable)")")
                                 .tag(p["id"]?.stringValue ?? "")
                         }
                     }
                     if let p = model.providers.first(where: { $0["id"]?.stringValue == model.selectedProviderID }) {
-                        Text(p["description"]?.stringValue ?? "")
-                            .font(.caption).foregroundStyle(.secondary)
+                        let available = p["available"]?.boolValue == true
+                        if !available {
+                            Text("This provider is unavailable right now. \(p["description"]?.stringValue ?? "")")
+                                .font(.caption).foregroundStyle(.orange)
+                        } else {
+                            Text((p["description"]?.stringValue ?? "") + (p["model"]?.stringValue.map { " Model: \($0)." } ?? ""))
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
                         if let lims = p["limitations"]?.arrayValue, !lims.isEmpty {
                             ForEach(Array(lims.enumerated()), id: \.offset) { _, l in
                                 Text("• \(l.stringValue ?? "")").font(.caption2).foregroundStyle(.secondary)
@@ -266,7 +279,7 @@ struct ExplainTab: View {
                             }
                         }
                         .buttonStyle(.borderedProminent)
-                        .disabled(!canGenerate || model.providers.isEmpty)
+                        .disabled(!canGenerate || !selectedProviderAvailable)
                         Text("Only the selected, already-stored evidence is used. Missing evidence is never invented.")
                             .font(.caption2).foregroundStyle(.secondary)
                     }

@@ -4,9 +4,16 @@ use std::collections::HashSet;
 use std::fmt;
 use uuid::Uuid;
 
-/// Proveedor local por defecto. Es el único proveedor registrado en esta fase:
-/// un explicador determinista por plantillas que SÓLO compone texto a partir de
-/// evidencias suministradas y cita cada evidencia. No hay red ni LLM.
+mod llm;
+pub use llm::{
+    LocalLlmApi, LocalLlmConfig, LocalLlmProvider, DEFAULT_OLLAMA_BASE_URL,
+    DEFAULT_OPENAI_BASE_URL, LOCAL_LLM_PROVIDER_ID, MAX_LLM_RESPONSE_BYTES,
+};
+
+/// Provedor local por defecto: un explicador determinista por plantillas que
+/// SÓLO compone texto a partir de evidencias suministradas e cita cada
+/// evidencia. Non usa LLM nin rede. O provedor opcional `local-llm` (Ollama /
+/// OpenAI-compatible en loopback) comparte a mesma política de evidencias.
 pub const LOCAL_PROVIDER_ID: &str = "local-evidence";
 pub const MAX_EVIDENCE_ITEMS: usize = 64;
 pub const MAX_EVIDENCE_TEXT_CHARS: usize = 2000;
@@ -259,6 +266,17 @@ fn kind_label(kind: &str) -> &'static str {
     }
 }
 
+/// Normaliza as restricións da petición (trim, non baleiras, acoutadas).
+pub(crate) fn clean_constraints(constraints: &[String]) -> Vec<String> {
+    constraints
+        .iter()
+        .map(|c| c.trim().to_string())
+        .filter(|c| !c.is_empty())
+        .take(MAX_CONSTRAINTS)
+        .map(|c| c.chars().take(MAX_CONSTRAINT_CHARS).collect())
+        .collect()
+}
+
 /// Proveedor local determinista: compone resumen, afirmaciones y limitaciones
 /// estrictamente a partir de la evidencia recibida. Misma evidencia ⇒ mismas
 /// afirmaciones (sólo cambian `id` y `generated_at`).
@@ -360,14 +378,7 @@ impl ExplanationProvider for LocalEvidenceProvider {
             }
         }
 
-        let constraints: Vec<String> = request
-            .constraints
-            .iter()
-            .map(|c| c.trim().to_string())
-            .filter(|c| !c.is_empty())
-            .take(MAX_CONSTRAINTS)
-            .map(|c| c.chars().take(MAX_CONSTRAINT_CHARS).collect())
-            .collect();
+        let constraints: Vec<String> = clean_constraints(&request.constraints);
 
         let mut limitations = vec![
             "Local deterministic provider: the explanation is composed only from the supplied evidence items. No external model, network access, or game execution is involved.".to_string(),
@@ -408,8 +419,9 @@ impl ExplanationProvider for LocalEvidenceProvider {
     }
 }
 
-/// Registro de proveedores. En esta fase sólo existe el proveedor local; los
-/// proveedores remotos no están implementados ni registrados.
+/// Registro de provedores. Inclúe sempre o explicador local determinista e o
+/// provedor LLM local opcional (activo só se está configurado por contorno e
+/// apunta a loopback). Non hai provedores remotos rexistrados.
 pub struct ProviderRegistry {
     providers: Vec<Box<dyn ExplanationProvider>>,
 }
@@ -421,8 +433,17 @@ impl ProviderRegistry {
         }
     }
 
-    /// Registro por defecto: sólo el explicador local determinista.
+    /// Registro por defecto: explicador determinista + LLM local opcional
+    /// (`local-llm`, desactivado/dispoñible segundo `NOVA_LLM_*`).
     pub fn with_defaults() -> Self {
+        let mut registry = ProviderRegistry::new();
+        registry.register(Box::new(LocalEvidenceProvider::new()));
+        registry.register(Box::new(LocalLlmProvider::from_env()));
+        registry
+    }
+
+    /// Rexistro só co explicador determinista (sen LLM local).
+    pub fn deterministic_only() -> Self {
         let mut registry = ProviderRegistry::new();
         registry.register(Box::new(LocalEvidenceProvider::new()));
         registry
@@ -607,15 +628,24 @@ mod tests {
     }
 
     #[test]
-    fn registry_exposes_only_local_provider() {
+    fn registry_exposes_only_local_providers() {
         let registry = ProviderRegistry::with_defaults();
         let providers = registry.list();
-        assert_eq!(providers.len(), 1);
-        assert_eq!(providers[0].id, LOCAL_PROVIDER_ID);
-        assert_eq!(providers[0].kind, "local");
-        assert!(!providers[0].requires_network);
-        assert!(providers[0].available);
-        assert!(providers[0].model.is_none());
+        assert_eq!(providers.len(), 2);
+        let local = providers
+            .iter()
+            .find(|p| p.id == LOCAL_PROVIDER_ID)
+            .unwrap();
+        assert_eq!(local.kind, "local");
+        assert!(!local.requires_network);
+        assert!(local.available);
+        assert!(local.model.is_none());
+        let llm = providers
+            .iter()
+            .find(|p| p.id == LOCAL_LLM_PROVIDER_ID)
+            .unwrap();
+        assert_eq!(llm.kind, "local");
+        assert!(!llm.requires_network);
 
         let req = sample_request();
         assert_eq!(
@@ -624,6 +654,7 @@ mod tests {
         );
         let explanation = registry.explain(LOCAL_PROVIDER_ID, &req).unwrap();
         assert_eq!(explanation.claims.len(), 4);
+        assert_eq!(ProviderRegistry::deterministic_only().list().len(), 1);
     }
 
     #[test]
